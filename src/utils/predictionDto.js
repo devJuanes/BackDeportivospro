@@ -36,7 +36,8 @@ function mapStatus(raw) {
 
 function toPredictionJson(row, extra = {}) {
   if (!row) return null;
-  const status = mapStatus(row.status);
+  // abet/abetvip usan `state`; dp_predictions usa `status`; live también `outcome`.
+  const status = mapStatus(row.status || row.state || row.outcome);
   const matchPhase = resolveMatchPhase(row);
   const matchDate = normalizeMatchDate(row.match_date);
   const matchHour = row.match_hour ? String(row.match_hour).trim().slice(0, 5) : "00:00";

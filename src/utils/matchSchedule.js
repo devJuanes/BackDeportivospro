@@ -128,7 +128,7 @@ function mapStatusLocal(raw) {
 }
 
 function resolveMatchPhase(row, now = new Date()) {
-  const status = mapStatusLocal(row.status);
+  const status = mapStatusLocal(row.status || row.state || row.outcome);
   if (status === "won" || status === "lost" || status === "void") return "finished";
   if (row.is_live || status === "live") return "live";
 

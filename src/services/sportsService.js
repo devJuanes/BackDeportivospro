@@ -74,13 +74,68 @@ function parseCompetitors(event) {
   };
 }
 
+/** Convierte slug ESPN (ej. 2026-womens-international-friendly) a etiqueta legible. */
+function humanizeEspnSeasonSlug(slugOrName = "") {
+  const raw = String(slugOrName || "").trim();
+  if (!raw) return "";
+  if (/@/.test(raw)) return "";
+  const lower = raw.toLowerCase().replace(/_/g, "-");
+  const body = lower.replace(/^\d{4}-/, "");
+  const known = [
+    [/women'?s?-?international-?friendly|womens-international-friendly/, "Amistoso internacional femenino"],
+    [/mens?-?international-?friendly|men-s-international-friendly/, "Amistoso internacional"],
+    [/international-friendly|club-friendly|friendly/, "Amistoso"],
+    [/fifa\.?worldq\.?caf|world-?cup-?qualifying.*caf|caf.*world/, "Eliminatorias Mundial (CAF)"],
+    [/fifa\.?worldq|world-?cup-?qualifying/, "Eliminatorias Mundial"],
+    [/caf\.?nations|africa.?cup|afcon/, "Copa África"],
+    [/conmebol\.libertadores|libertadores/, "Copa Libertadores"],
+    [/conmebol\.sudamericana|sudamericana/, "Copa Sudamericana"],
+    [/col\.1|liga.?betplay|dimayor/, "Liga BetPlay"],
+    [/mex\.1|liga.?mx/, "Liga MX"],
+    [/arg\.1|liga.?profesional/, "Liga Profesional Argentina"],
+    [/eng\.1|premier.?league/, "Premier League"],
+    [/esp\.1|la.?liga/, "LaLiga"],
+    [/ita\.1|serie.?a/, "Serie A"],
+    [/ger\.1|bundesliga/, "Bundesliga"],
+    [/uefa\.champions|champions.?league/, "Champions League"],
+    [/uefa\.europa/, "Europa League"],
+  ];
+  for (const [re, label] of known) {
+    if (re.test(body) || re.test(lower)) return label;
+  }
+  const pretty = body
+    .replace(/-/g, " ")
+    .replace(/\b\w/g, (c) => c.toUpperCase())
+    .trim();
+  return pretty || "Fútbol";
+}
+
 function parseLeague(event) {
-  return (
-    event?.competitions?.[0]?.league?.name ||
-    event?.league?.name ||
-    event?.shortName ||
-    "League"
-  );
+  const nameCandidates = [
+    event?.competitions?.[0]?.league?.name,
+    event?.league?.name,
+    event?.season?.name,
+  ];
+  for (const candidate of nameCandidates) {
+    const cleaned = String(candidate || "").trim();
+    if (!cleaned || /@/.test(cleaned)) continue;
+    // season.name a veces es el slug
+    if (/^\d{4}-[a-z0-9.-]+$/i.test(cleaned) || /friendly|worldq|women/i.test(cleaned)) {
+      return humanizeEspnSeasonSlug(cleaned);
+    }
+    return cleaned;
+  }
+
+  const slug =
+    event?.season?.slug ||
+    event?.competitions?.[0]?.league?.slug ||
+    event?.league?.slug ||
+    "";
+  const fromSlug = humanizeEspnSeasonSlug(slug);
+  if (fromSlug) return fromSlug;
+
+  // Nunca usar shortName del partido (ej. "CON @ GAB").
+  return "Fútbol";
 }
 
 function espnHeaders() {
@@ -408,6 +463,29 @@ async function getTodayFixturesBySport(sport = "football", dateIso = null) {
     logger.warn(`TheSportsDB respaldo falló (${sport}): ${error.message}`);
   }
 
+  /** Fútbol: anteponer LATAM (BetPlay, Liga MX, Arg, etc.) para que no lo coma soccer/all EU. */
+  if (sport === "football" && process.env.FACTORY_MERGE_LATAM_INTO_GLOBAL !== "false") {
+    try {
+      const latam = await getTodayFootballFixturesLatam(effectiveDateIso);
+      if (latam.length > 0) {
+        const seen = new Set();
+        const combined = [];
+        for (const row of [...latam, ...merged]) {
+          const k = `${String(row.homeTeam).toLowerCase()}|${String(row.awayTeam).toLowerCase()}`;
+          if (seen.has(k)) continue;
+          seen.add(k);
+          combined.push(row);
+        }
+        logger.info(
+          `Football merge LATAM+global: latam=${latam.length} total=${combined.length} (${effectiveDateIso})`
+        );
+        merged = combined;
+      }
+    } catch (error) {
+      logger.warn(`Merge LATAM en global falló: ${error.message}`);
+    }
+  }
+
   if (merged.length > 0) {
     try {
       await upsertFixtures(
@@ -443,6 +521,47 @@ async function getTodayFixturesBySport(sport = "football", dateIso = null) {
     logger.warn(`No se pudo usar caché de fixtures (${sport}): ${error.message}`);
     return [];
   }
+}
+
+/**
+ * Resultados en vivo/finalizados del scoreboard ESPN para liquidación.
+ * No filtra LATAM: amistosos/mundiales también deben poder cerrar picks.
+ */
+async function getScoreboardResultsForDate(sport = "football", dateIso = null) {
+  const timezone = getFactoryTimezone();
+  const effectiveDateIso = dateIso || formatDateInTimezone(new Date(), timezone);
+  let events = [];
+  try {
+    events = await fetchEspnScoreboardRaw(sport, effectiveDateIso);
+  } catch (error) {
+    logger.warn(`ESPN scoreboard settle (${sport}, ${effectiveDateIso}): ${error.message}`);
+    return [];
+  }
+  const rows = mapEspnEventsToFootballFixtures(events, effectiveDateIso, sport)
+    .filter((row) => {
+      const st = String(row.status || "").toLowerCase();
+      if (st === "post" || st === "in") return true;
+      return (row.homeGoals || 0) + (row.awayGoals || 0) > 0;
+    })
+    .map((row) => ({ ...row, source: row.source || "espn_scoreboard" }));
+
+  if (rows.length) {
+    try {
+      await upsertFixtures(
+        rows.map((r) => ({
+          ...r,
+          source: "espn",
+          eventId: r.eventId || `${r.homeTeam}-${r.awayTeam}-${r.match_date}`,
+        })),
+      );
+    } catch (error) {
+      // MatuDB a veces no hace UPSERT real; el marcador ya vive en memoria para settle.
+      if (!/duplicate|already exists/i.test(String(error.message || ""))) {
+        logger.warn(`ESPN settle cache upsert: ${error.message}`);
+      }
+    }
+  }
+  return rows;
 }
 
 async function getLiveMatchesBySport(sport = "football") {
@@ -498,4 +617,5 @@ module.exports = {
   getTodayFixturesBySport,
   getTodayFootballFixturesLatam,
   getLiveMatchesBySport,
+  getScoreboardResultsForDate,
 };

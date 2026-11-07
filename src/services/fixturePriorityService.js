@@ -1,7 +1,37 @@
-const { clamp, formatDateInTimezone } = require("../utils/helpers");
+const { clamp, formatDateInTimezone, normalizeMatchDate } = require("../utils/helpers");
 
 const DEFAULT_PRIORITY_TERMS = [
+  // LATAM primero (audiencia Winquina)
+  "betplay",
+  "dimayor",
+  "liga betplay",
+  "primera a",
+  "colombia",
+  "liga mx",
+  "liga bbva",
+  "argentina",
+  "liga profesional",
+  "brasileir",
+  "serie a brazil",
   "libertadores",
+  "sudamericana",
+  "liga pro",
+  "ecuador",
+  "liga 1",
+  "peru",
+  "bolivia",
+  "paraguay",
+  "uruguay",
+  "chile",
+  "atletico nacional",
+  "millonarios",
+  "america de cali",
+  "junior",
+  "deportivo cali",
+  "once caldas",
+  "independiente medellin",
+  "deportes tolima",
+  // Top EU
   "champions",
   "premier",
   "la liga",
@@ -11,31 +41,9 @@ const DEFAULT_PRIORITY_TERMS = [
   "serie a",
   "bundesliga",
   "ligue 1",
-  "sudamericana",
   "europa league",
   "mundial",
   "copa",
-  "betplay",
-  "dimayor",
-  "primera a",
-  "colombia",
-  "liga pro",
-  "liga mx",
-  "ecuador",
-  "liga 1",
-  "peru",
-  "bolivia",
-  "paraguay",
-  "uruguay",
-  "chile",
-  "argentina",
-  "brasileir",
-  "atletico nacional",
-  "millonarios",
-  "america de cali",
-  "junior",
-  "deportivo cali",
-  "once caldas",
   // multi-sport
   "nba",
   "wnba",
@@ -55,6 +63,10 @@ const DEFAULT_PRIORITY_TERMS = [
   "bellator",
 ];
 
+/** Ligas / copas de bajo valor editorial (llenan el cupo y parecen “basura”). */
+const LOW_VALUE_LEAGUE_RE =
+  /\b(fa cup|efl trophy|efl cup|carabao|vanarama|national league|non[- ]?league|amistoso|friendly|club friendly|u-?21|u-?19|u-?18|u-?17|youth|reserve|women'?s championship|premier league 2)\b/i;
+
 function getPriorityTerms() {
   const raw = process.env.FACTORY_PRIORITY_TERMS;
   if (!raw) return DEFAULT_PRIORITY_TERMS;
@@ -64,8 +76,43 @@ function getPriorityTerms() {
     .filter(Boolean);
 }
 
+function normalizePriorityText(value = "") {
+  return String(value || "")
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
 function buildText(fixture) {
-  return `${fixture.league || ""} ${fixture.homeTeam || ""} ${fixture.awayTeam || ""}`.toLowerCase();
+  const path = String(fixture.espn_league_path || fixture.espnLeaguePath || "");
+  return normalizePriorityText(
+    `${fixture.league || ""} ${fixture.homeTeam || ""} ${fixture.awayTeam || ""} ${path}`,
+  );
+}
+
+/** Clásicos / derbis LATAM que deben ganar cupo editorial sí o sí. */
+const CLASICO_PAIRS = [
+  ["america de cali", "deportivo cali"],
+  ["millonarios", "santa fe"],
+  ["atletico nacional", "independiente medellin"],
+  ["boca juniors", "river plate"],
+  ["independiente", "racing"],
+  ["flamengo", "fluminense"],
+  ["corinthians", "palmeiras"],
+  ["sao paulo", "santos"],
+  ["barcelona", "real madrid"],
+];
+
+function isClasicoPair(home, away) {
+  const h = normalizePriorityText(home);
+  const a = normalizePriorityText(away);
+  if (!h || !a) return false;
+  return CLASICO_PAIRS.some(
+    ([x, y]) =>
+      (h.includes(x) && a.includes(y)) || (h.includes(y) && a.includes(x)),
+  );
 }
 
 function toHourNumber(hour = "00:00") {
@@ -94,15 +141,63 @@ function computePriorityScore(fixture, terms, calendarDayIso) {
   const text = buildText(fixture);
   let score = 0;
   for (const term of terms) {
-    if (text.includes(term)) score += 18;
+    const t = normalizePriorityText(term);
+    if (t && text.includes(t)) score += 22;
   }
+  const league = String(fixture.league || "");
+  const path = String(fixture.espn_league_path || fixture.espnLeaguePath || "").toLowerCase();
+  // shortName mal guardado como liga (ej. "TOT @ LEE")
+  if (/@/.test(league)) score -= 50;
+  if (LOW_VALUE_LEAGUE_RE.test(league) || LOW_VALUE_LEAGUE_RE.test(text)) score -= 35;
+
+  // Fuentes / rutas LATAM (no depender solo de source === espn_latam).
+  if (fixture.source === "espn_latam" || path.startsWith("soccer/")) {
+    if (path.includes("col.1") || /\b(betplay|dimayor|colombia)\b/.test(text)) score += 95;
+    else if (path.includes("arg.1") || /\b(liga profesional|argentina)\b/.test(text)) score += 80;
+    else if (/conmebol|libertadores|sudamericana|recopa/.test(path + " " + text)) score += 75;
+    else if (
+      /bra\.|mex\.|chi\.|ecu\.|per\.|uru\.|par\.|bol\.|ven\./.test(path) ||
+      /\b(brasileir|liga mx|liga pro|chile|peru|uruguay|paraguay|bolivia|venezuela)\b/.test(text)
+    ) {
+      score += 60;
+    } else if (fixture.source === "espn_latam") {
+      score += 45;
+    }
+  }
+
+  // Clausura/Apertura ESPN suele omitir "Colombia": si hay clubes CO conocidos, empujar.
+  if (
+    /\b(america de cali|deportivo cali|millonarios|atletico nacional|junior|once caldas|tolima|medellin|santa fe)\b/.test(
+      text,
+    )
+  ) {
+    score += 40;
+  }
+
+  if (isClasicoPair(fixture.homeTeam, fixture.awayTeam)) score += 55;
+
+  // Castigo suave a ruido EU puro cuando hay señal LATAM en el mismo ciclo.
+  if (
+    /\b(premier|champions|bundesliga|serie a|ligue 1|la liga|laliga)\b/.test(text) &&
+    !/\b(colombia|argentina|brasil|mexico|libertadores|sudamericana|betplay)\b/.test(text) &&
+    !path.includes("col.") &&
+    !path.includes("arg.") &&
+    !path.includes("conmebol")
+  ) {
+    score -= 18;
+  }
+
   const tz = process.env.FACTORY_TIMEZONE || "America/Bogota";
+  const kickMin = toHourNumber(fixture.match_hour || "12:00");
+  // Ventana útil CO (11:00–23:59). Castiga madrugada EU que llenaba el cupo.
+  if (kickMin < 10 * 60) score -= 28;
+  else if (kickMin >= 11 * 60 && kickMin <= 23 * 60 + 59) score += 14;
+
   if (
     calendarDayIso &&
-    fixture.match_date === calendarDayIso &&
+    normalizeMatchDate(fixture.match_date, tz) === calendarDayIso &&
     fixture.status === "pre"
   ) {
-    const kickMin = toHourNumber(fixture.match_hour || "00:00");
     const nowMin = nowMinutesInFactoryTz(tz);
     let deltaMin = kickMin - nowMin;
     if (deltaMin >= 0 && deltaMin <= 240) {
@@ -115,8 +210,6 @@ function computePriorityScore(fixture, terms, calendarDayIso) {
   score += clamp(goals, 0, 6);
   const minute = fixture.minute || 0;
   if (minute > 0) score += clamp(Math.floor(minute / 10), 0, 8);
-  const hourWeight = Math.max(0, 1440 - toHourNumber(fixture.match_hour || "00:00")) / 240;
-  score += Math.round(hourWeight);
   return score;
 }
 
