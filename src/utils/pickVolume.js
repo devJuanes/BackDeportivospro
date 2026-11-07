@@ -10,8 +10,9 @@ const {
 } = require("./predictionDedupe");
 
 function getMaxPicksPerMatch() {
-  const n = Number.parseInt(process.env.FACTORY_MAX_PICKS_PER_MATCH || "2", 10);
-  return Math.min(2, Math.max(1, Number.isFinite(n) ? n : 2));
+  /** 3 tips/partido por defecto → más mercados + analítica por cruce. */
+  const n = Number.parseInt(process.env.FACTORY_MAX_PICKS_PER_MATCH || "3", 10);
+  return Math.max(1, Math.min(5, Number.isFinite(n) ? n : 3));
 }
 
 function getDailyCap(tier = "free") {

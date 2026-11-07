@@ -76,11 +76,11 @@ function evaluateFootballPickFromText(
     }
   }
 
-  if (/ambos\s+marcan|btts|gg\b/.test(t)) {
+  if (/ambos(?:\s+equipos)?\s+marcan|btts|gg\b/.test(t)) {
     const both = h > 0 && a > 0;
     const wantsNo =
-      /\bno\b/.test(t.split(/ambos\s+marcan|btts/)[1] || "") ||
-      /ambos\s+marcan\s*:\s*no|btts\s*no|no\s+ambos/.test(t);
+      /\bno\b/.test(t.split(/ambos(?:\s+equipos)?\s+marcan|btts/)[1] || "") ||
+      /ambos(?:\s+equipos)?\s+marcan\s*:\s*no|btts\s*no|no\s+ambos/.test(t);
     if (wantsNo) {
       if (both) return "lost";
       if (matchFinished) return "won";

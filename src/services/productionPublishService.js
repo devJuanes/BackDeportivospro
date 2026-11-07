@@ -110,13 +110,26 @@ async function publishPickToProduction(pick, tier = "free") {
   }
 
   const dailyCap = getDailyCap(tier);
+  const latamReserve = Math.max(
+    0,
+    Number.parseInt(process.env.FACTORY_LATAM_RESERVE_SLOTS || "8", 10) || 8,
+  );
   const { data: dayRows } = await db
     .from(table)
-    .select("id,sport,home_team_name,away_team_name,prediction,confidence,match_date")
+    .select("id,sport,home_team_name,away_team_name,prediction,confidence,match_date,league")
     .eq("match_date", row.match_date)
     .limit(600);
-  if ((dayRows || []).length >= dailyCap) {
-    return { published: false, reason: "daily_cap", table, cap: dailyCap };
+  const blob = `${row.league || ""} ${row.home_team_name || ""} ${row.away_team_name || ""}`
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "");
+  const isLatamPriority =
+    /\b(colombia|betplay|dimayor|argentina|brasil|mexico|libertadores|sudamericana|america de cali|deportivo cali|millonarios|nacional|boca|river)\b/.test(
+      blob,
+    );
+  const softCap = dailyCap + (isLatamPriority ? latamReserve : 0);
+  if ((dayRows || []).length >= softCap) {
+    return { published: false, reason: "daily_cap", table, cap: softCap };
   }
 
   const existing = new Set((dayRows || []).map((r) => productionDedupeKey(r)));

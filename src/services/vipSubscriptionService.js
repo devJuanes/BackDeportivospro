@@ -25,12 +25,26 @@ function resolveGrantMinutes(meta) {
  * Otorga minutos VIP por referencia (idempotente).
  * Preferir esta vía con metadata de Landa Pay.
  */
-async function grantVipMinutes(userId, reference, paymentTransactionId, minutes) {
+/**
+ * @param {string} userId
+ * @param {string} reference
+ * @param {string|null} paymentTransactionId
+ * @param {number} minutes
+ * @param {{ coins?: number }} [opts] — monedas a sumar (1 USD = 1000 monedas)
+ */
+async function grantVipMinutes(
+  userId,
+  reference,
+  paymentTransactionId,
+  minutes,
+  opts = {},
+) {
   const mins = Math.floor(Number(minutes) || 0);
+  const coins = Math.max(0, Math.round(Number(opts.coins) || 0));
   const uid = String(userId || "").trim();
   const ref = String(reference || "").trim();
   if (!uid || !ref || mins <= 0) {
-    return { granted: false, vipExpiresAt: null, alreadyRedeemed: false, minutes: 0 };
+    return { granted: false, vipExpiresAt: null, alreadyRedeemed: false, minutes: 0, coins: 0 };
   }
 
   const refEsc = sqlEscape(ref);
@@ -58,14 +72,16 @@ upd AS (
         ELSE NOW() + (${mins}::text || ' minutes')::interval
       END
     ),
+    coins_balance = COALESCE(coins_balance, 0) + ${coins},
     updated_at = NOW()
   WHERE (id::text = '${uidEsc}' OR firebase_uid = '${uidEsc}')
     AND EXISTS (SELECT 1 FROM ins)
-  RETURNING vip_expires_at::text AS vip_expires_at
+  RETURNING vip_expires_at::text AS vip_expires_at, coins_balance
 )
 SELECT
   (SELECT COUNT(*) FROM ins) AS inserted,
-  (SELECT vip_expires_at FROM upd LIMIT 1) AS vip_expires_at;
+  (SELECT vip_expires_at FROM upd LIMIT 1) AS vip_expires_at,
+  (SELECT coins_balance FROM upd LIMIT 1) AS coins_balance;
 `;
 
   try {
@@ -95,7 +111,7 @@ LIMIT 1;
     }
     if (granted) {
       logger.info(
-        `[vip] Otorgado/extendido user=${uid} ref_tail=${ref.slice(-28)} minutes=${mins}`,
+        `[vip] Otorgado/extendido user=${uid} ref_tail=${ref.slice(-28)} minutes=${mins} coins=+${coins}`,
       );
     }
     return {
@@ -103,6 +119,7 @@ LIMIT 1;
       vipExpiresAt: vipExpiresAt ? String(vipExpiresAt) : null,
       alreadyRedeemed,
       minutes: mins,
+      coins: granted ? coins : 0,
     };
   } catch (e) {
     logger.error("[vip] grantVipMinutes", e);

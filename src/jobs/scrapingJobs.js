@@ -159,31 +159,68 @@ async function runPredictionPipeline(options = {}) {
 
   const freeDayTotal = Math.max(existingFree.length, plantFreeCount);
   const vipDayTotal = Math.max(existingVip.length, plantVipCount);
-  if (freeDayTotal >= dailyCapFree && vipDayTotal >= dailyCapVip) {
-    logger.info(
-      `[pipeline] tope diario alcanzado (${sport}) free=${freeDayTotal}/${dailyCapFree} vip=${vipDayTotal}/${dailyCapVip} — skip`
-    );
-    return {
-      free: 0,
-      vip: 0,
-      published_free: 0,
-      published_vip: 0,
-      sport,
-      latam_only: latamOnly,
-      skipped_daily_cap: true,
-      fixtures_total: fixtures.length,
-    };
-  }
+  const latamReserve = Math.max(
+    0,
+    Number.parseInt(process.env.FACTORY_LATAM_RESERVE_SLOTS || "8", 10) || 8,
+  );
+  const atHardCap = freeDayTotal >= dailyCapFree && vipDayTotal >= dailyCapVip;
 
   /** Fixtures sin cubrir del todo (menos de maxPerMatch tips). */
-  const uncoveredForFree = fixturesByPriority.filter((f) => {
+  let uncoveredForFree = fixturesByPriority.filter((f) => {
     const k = fixtureKeyForTier(f, sport);
     return (picksByFixtureFree.get(k) || []).length < maxPerMatch;
   });
-  const uncoveredForVip = fixturesByPriority.filter((f) => {
+  let uncoveredForVip = fixturesByPriority.filter((f) => {
     const k = fixtureKeyForTier(f, sport);
     return (picksByFixtureVip.get(k) || []).length < maxPerMatch;
   });
+
+  // Con cupo lleno: solo clásicos / Colombia-ARG top (reserva editorial).
+  if (atHardCap) {
+    const elite = fixturesByPriority
+      .filter((f) => Number(f.priority_score) >= 150)
+      .slice(0, latamReserve);
+    if (!elite.length || sport !== "football") {
+      logger.info(
+        `[pipeline] tope diario alcanzado (${sport}) free=${freeDayTotal}/${dailyCapFree} vip=${vipDayTotal}/${dailyCapVip} — skip`,
+      );
+      return {
+        free: 0,
+        vip: 0,
+        published_free: 0,
+        published_vip: 0,
+        sport,
+        latam_only: latamOnly,
+        skipped_daily_cap: true,
+        fixtures_total: fixtures.length,
+      };
+    }
+    logger.info(
+      `[pipeline] cupo lleno — reserva LATAM/clásicos ${elite.length} (score≥150): ${elite
+        .map((f) => `${f.homeTeam} vs ${f.awayTeam}`)
+        .join(" · ")}`,
+    );
+    uncoveredForFree = elite.filter((f) => {
+      const k = fixtureKeyForTier(f, sport);
+      return (picksByFixtureFree.get(k) || []).length < maxPerMatch;
+    });
+    uncoveredForVip = elite.filter((f) => {
+      const k = fixtureKeyForTier(f, sport);
+      return (picksByFixtureVip.get(k) || []).length < maxPerMatch;
+    });
+    if (!uncoveredForFree.length && !uncoveredForVip.length) {
+      return {
+        free: 0,
+        vip: 0,
+        published_free: 0,
+        published_vip: 0,
+        sport,
+        latam_only: latamOnly,
+        skipped_daily_cap: true,
+        fixtures_total: fixtures.length,
+      };
+    }
+  }
 
   /** IA: prioriza fixtures sin cubrir (free o vip). Si ya está todo cubierto, usa los top normales. */
   const aiTargetSet = new Map();
@@ -195,7 +232,8 @@ async function runPredictionPipeline(options = {}) {
   const aiTargets = Array.from(aiTargetSet.values());
   const aiInputFixtures = aiTargets.length > 0 ? aiTargets : fixturesByPriority;
 
-  const fromFixtures = buildPredictionsFromFixtures(prioritizedFixtures, {
+  // Motor de reglas: orden real por prioridad (CO/ARG/clásicos primero), no pool barajado.
+  const fromFixtures = buildPredictionsFromFixtures(fixturesByPriority, {
     free: batchFree,
     vip: batchVip,
   });
@@ -243,11 +281,25 @@ async function runPredictionPipeline(options = {}) {
   let freeInsertedToday = freeDayTotal;
   let vipInsertedToday = vipDayTotal;
 
+  function pickLooksLatamPriority(pick) {
+    const blob = `${pick.league || ""} ${pick.homeTeam?.name || pick.home_team_name || ""} ${pick.awayTeam?.name || pick.away_team_name || ""}`
+      .toLowerCase()
+      .normalize("NFD")
+      .replace(/[\u0300-\u036f]/g, "");
+    return /\b(colombia|betplay|dimayor|argentina|brasil|mexico|libertadores|sudamericana|america de cali|deportivo cali|millonarios|nacional|boca|river|junior|tolima|pereira)\b/.test(
+      blob,
+    );
+  }
+  function softCapFor(tier, pick) {
+    const base = tier === "vip" ? dailyCapVip : dailyCapFree;
+    return base + (pickLooksLatamPriority(pick) ? latamReserve : 0);
+  }
+
   /** Mismo mercado (p.ej. hándicap -0.25) no se inserta dos veces ni en free ni en vip. */
   const usedMarketKeys = new Set([...existingFreeKeys, ...existingVipKeys]);
 
   for (const pick of freePicks) {
-    if (freeInsertedToday >= dailyCapFree) break;
+    if (freeInsertedToday >= softCapFor("free", pick)) continue;
     const key = buildMatchKey(pick);
     const fk = fixtureTierDedupeKey(pick);
     if (usedMarketKeys.has(key) || existingFreeKeys.has(key)) continue;
@@ -277,7 +329,7 @@ async function runPredictionPipeline(options = {}) {
     }
   }
   for (const pick of vipPicks) {
-    if (vipInsertedToday >= dailyCapVip) break;
+    if (vipInsertedToday >= softCapFor("vip", pick)) continue;
     const key = buildMatchKey(pick);
     const fk = fixtureTierDedupeKey(pick);
     if (usedMarketKeys.has(key) || existingVipKeys.has(key)) continue;

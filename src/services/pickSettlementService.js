@@ -1,12 +1,12 @@
 /**
  * Cierra automáticamente picks pendientes (won/lost) y sincroniza marcador real.
- * Usa fixtures en vivo + finalizados (caché ESPN + SoccersAPI).
+ * Fuentes: fixtures_cache + ESPN scoreboard + SoccersAPI + Sofascore.
  */
 const logger = require("../utils/logger");
 const { db } = require("../config/database");
-const { getFixturesByDateSport } = require("../models/fixtureModel");
+const { getFixturesByDateSport, upsertFixtures } = require("../models/fixtureModel");
 const { evaluateFootballPickFromText } = require("../utils/pickResultEvaluator");
-const { formatDateInTimezone } = require("../utils/helpers");
+const { formatDateInTimezone, normalizeMatchDate } = require("../utils/helpers");
 const { normalizeTeamToken } = require("../utils/predictionDedupe");
 const { isPlausibleScore } = require("../utils/liveScoreMatch");
 const { settledFromRow, hardenSettledPatch } = require("../utils/preserveSettledOutcome");
@@ -19,6 +19,15 @@ function teamsLikelyMatch(a, b) {
   const y = normalizeTeamToken(b);
   if (!x || !y) return false;
   if (x === y) return true;
+
+  // Contención por palabra: "congo" ⊂ "republica del congo" (antes fallaba por len < 6).
+  const shorter = x.length <= y.length ? x : y;
+  const longer = x.length > y.length ? x : y;
+  if (shorter.length >= 4) {
+    const wordRe = new RegExp(`(?:^|\\s)${shorter.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?:\\s|$)`);
+    if (wordRe.test(longer)) return true;
+  }
+
   // Evitar matches flojos (ej. "M" / "Sun") que mezclan marcadores entre partidos.
   if (x.length < 6 || y.length < 6) return false;
   if (x.includes(y) || y.includes(x)) return true;
@@ -81,7 +90,7 @@ function isLiveStatus(status) {
 }
 
 /** Fixtures del día: live + finalizados (para early settle + marcador). */
-async function loadResultsForDate(dateIso, sport = "football") {
+async function loadResultsForDate(dateIso, sport = "football", pendingPairs = []) {
   const byPair = new Map();
   let dbRows = [];
   const sportKey = String(sport || "football").toLowerCase() || "football";
@@ -121,59 +130,119 @@ async function loadResultsForDate(dateIso, sport = "football") {
     put(f.team_a, f.team_b, f.home_goals, f.away_goals, f.status, f.minute, "cache");
   }
 
+  // ESPN scoreboard fresco (cubre amistosos tipo Gabón–Congo que la caché deja en pre).
+  try {
+    const { getScoreboardResultsForDate } = require("./sportsService");
+    const espnRows = await getScoreboardResultsForDate(sportKey === "soccer" ? "football" : sportKey, dateIso);
+    for (const s of espnRows) {
+      put(s.homeTeam, s.awayTeam, s.homeGoals, s.awayGoals, s.status, s.minute, "espn");
+    }
+  } catch (error) {
+    logger.warn(`Settlement ESPN ${dateIso}/${sportKey}: ${error.message}`);
+  }
+
+  const unresolvedPairs = () =>
+    (pendingPairs || []).filter((p) => {
+      const hit = findFixtureRow([...byPair.values()], p.home, p.away);
+      return !hit || !isFinishedStatus(hit.status);
+    });
+
   if (sportKey === "football" || sportKey === "soccer") {
-    try {
-      const { isConfigured, getSoccersFootballFixturesForDate } = require("./soccersApiService");
-      if (isConfigured()) {
-        const soc = await getSoccersFootballFixturesForDate(dateIso);
-        for (const s of soc) {
-          put(s.homeTeam, s.awayTeam, s.homeGoals, s.awayGoals, s.status, s.minute, "soccersapi");
+    // Soccers/Sofascore solo si aún faltan marcadores (evita timeouts de 1–2 min por día).
+    if (unresolvedPairs().length > 0) {
+      try {
+        const { isConfigured, getSoccersFootballFixturesForDate } = require("./soccersApiService");
+        if (isConfigured()) {
+          const soc = await getSoccersFootballFixturesForDate(dateIso);
+          for (const s of soc) {
+            put(s.homeTeam, s.awayTeam, s.homeGoals, s.awayGoals, s.status, s.minute, "soccersapi");
+          }
         }
+      } catch (error) {
+        logger.warn(`Settlement SoccersAPI ${dateIso}: ${error.message}`);
       }
-    } catch (error) {
-      logger.warn(`Settlement SoccersAPI ${dateIso}: ${error.message}`);
+    }
+
+    const stillOpen = unresolvedPairs();
+    if (stillOpen.length > 0) {
+      try {
+        const {
+          isEnabled: sofaEnabled,
+          getSofaFootballFixturesForDate,
+          resolveSofaResultsForPairs,
+        } = require("./sofascoreService");
+        if (sofaEnabled()) {
+          const sofa = await getSofaFootballFixturesForDate(dateIso);
+          for (const s of sofa) {
+            put(s.homeTeam, s.awayTeam, s.homeGoals, s.awayGoals, s.status, s.minute, "sofascore");
+          }
+
+          const unresolved = unresolvedPairs();
+          if (unresolved.length) {
+            const resolved = await resolveSofaResultsForPairs(dateIso, unresolved);
+            for (const s of resolved) {
+              put(s.homeTeam, s.awayTeam, s.homeGoals, s.awayGoals, s.status, s.minute, "sofascore");
+            }
+            if (resolved.length) {
+              try {
+                await upsertFixtures(
+                  resolved.map((r) => ({
+                    ...r,
+                    source: "sofascore",
+                    eventId: r.eventId || `sofa-${r.homeTeam}-${r.awayTeam}-${r.match_date}`,
+                  })),
+                );
+              } catch (error) {
+                logger.warn(`Sofascore cache upsert: ${error.message}`);
+              }
+            }
+          }
+        }
+      } catch (error) {
+        logger.warn(`Settlement Sofascore ${dateIso}: ${error.message}`);
+      }
     }
   }
 
   return [...byPair.values()];
 }
 
-async function applyPickPatch(table, pickId, patch) {
+async function applyPickPatch(table, pickId, patch, { isLiveTable = false } = {}) {
   // Blindaje: nunca degradar won/lost → pending/live.
   try {
     const { data } = await db
       .from(table)
-      .select("id,state,status,outcome")
+      .select(isLiveTable ? "id,state,status,outcome" : "id,state,status")
       .eq("id", pickId)
       .limit(1);
     const cur = Array.isArray(data) ? data[0] : data;
     if (cur) {
       hardenSettledPatch(cur, patch, {
-        liveTable: table === "abetlive" || String(table).includes("live"),
+        liveTable: isLiveTable || table === "abetlive" || String(table).includes("live"),
       });
     }
   } catch {
     /* si no se puede leer, igual intentar update */
   }
 
-  let u = await db.from(table).eq("id", pickId).update(patch);
+  // abet / abetvip / dp_predictions no tienen columna outcome.
+  const clean = { ...patch };
+  if (!isLiveTable && table !== "abetlive") {
+    delete clean.outcome;
+  }
+
+  let u = await db.from(table).eq("id", pickId).update(clean);
   if (u.error) {
     const msg = String(u.error.message || "").toLowerCase();
-    if (msg.includes("home_goals") || msg.includes("minute") || msg.includes("column") || msg.includes("live_ended")) {
-      const slim = { updated_at: patch.updated_at };
-      if (patch.state != null || patch.status != null) {
-        if (patch.state != null) slim.state = patch.state;
-        if (patch.status != null) slim.status = patch.status;
+    if (msg.includes("home_goals") || msg.includes("minute") || msg.includes("column") || msg.includes("live_ended") || msg.includes("outcome")) {
+      const drop = new Set(["home_goals", "away_goals", "minute", "live_ended"]);
+      if (!isLiveTable) drop.add("outcome");
+      const slim = {};
+      for (const [k, v] of Object.entries(clean)) {
+        if (drop.has(k)) continue;
+        slim[k] = v;
       }
-      // statusField generic
-      for (const k of Object.keys(patch)) {
-        if (["home_goals", "away_goals", "minute", "live_ended"].includes(k)) continue;
-        if (slim[k] === undefined) slim[k] = patch[k];
-      }
-      delete slim.home_goals;
-      delete slim.away_goals;
-      delete slim.minute;
-      delete slim.live_ended;
+      if (!slim.updated_at) slim.updated_at = clean.updated_at || new Date().toISOString();
       u = await db.from(table).eq("id", pickId).update(slim);
     }
   }
@@ -183,9 +252,11 @@ async function applyPickPatch(table, pickId, patch) {
 async function settleRowsForTable(table, config) {
   const { statusField, homeField, awayField, pickField, hasSport, isLiveTable } = config;
 
-  const selectCols = hasSport
+  const selectCols = isLiveTable
     ? `id, match_date, sport, ${homeField}, ${awayField}, ${pickField}, ${statusField}, home_goals, away_goals, minute, live_ended, outcome`
-    : `id, match_date, ${homeField}, ${awayField}, ${pickField}, ${statusField}, home_goals, away_goals, minute`;
+    : hasSport
+      ? `id, match_date, sport, ${homeField}, ${awayField}, ${pickField}, ${statusField}, home_goals, away_goals, minute`
+      : `id, match_date, ${homeField}, ${awayField}, ${pickField}, ${statusField}, home_goals, away_goals, minute`;
 
   const tz = process.env.FACTORY_TIMEZONE || "America/Bogota";
   const today = formatDateInTimezone(new Date(), tz);
@@ -265,9 +336,10 @@ async function settleRowsForTable(table, config) {
   // Agrupar por fecha + deporte para cargar fixtures correctos (fútbol/NBA/tenis/hockey).
   const byDateSport = new Map();
   const noDate = [];
+  const tzSettle = process.env.FACTORY_TIMEZONE || "America/Bogota";
   for (const p of picks) {
-    const d = String(p.match_date || "").slice(0, 10);
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(d)) {
+    const d = normalizeMatchDate(p.match_date, tzSettle);
+    if (!d || !/^\d{4}-\d{2}-\d{2}$/.test(d)) {
       noDate.push(p);
       continue;
     }
@@ -327,7 +399,7 @@ async function settleRowsForTable(table, config) {
             clear[statusField] = locked;
           }
         }
-        await applyPickPatch(table, pick.id, clear);
+        await applyPickPatch(table, pick.id, clear, { isLiveTable });
         scored += 1;
       }
       return;
@@ -350,7 +422,7 @@ async function settleRowsForTable(table, config) {
         patch[statusField] = result;
       }
       if (Object.keys(patch).length <= 1) return;
-      const u = await applyPickPatch(table, pick.id, patch);
+      const u = await applyPickPatch(table, pick.id, patch, { isLiveTable });
       if (!u.error) scored += 1;
       return;
     }
@@ -374,8 +446,6 @@ async function settleRowsForTable(table, config) {
         patch.live_ended = true;
       } else {
         patch[statusField] = outcome;
-        // También outcome para front/MatuDB (mapAbetRow lo lee).
-        patch.outcome = outcome;
       }
     } else if (isLiveTable && finished) {
       // Partido terminó: intentar outcome; pending SOLO si no hay resultado previo ni evaluable.
@@ -395,7 +465,7 @@ async function settleRowsForTable(table, config) {
       patch.state = "ended";
     }
 
-    const u = await applyPickPatch(table, pick.id, patch);
+    const u = await applyPickPatch(table, pick.id, patch, { isLiveTable });
     if (u.error) {
       logger.warn(`Settlement update ${table} ${pick.id}: ${u.error.message}`);
       return;
@@ -431,7 +501,11 @@ async function settleRowsForTable(table, config) {
   for (const { date: dateIso, sport, picks: datePicks } of byDateSport.values()) {
     let results = [];
     try {
-      results = await loadResultsForDate(dateIso, sport);
+      const pendingPairs = datePicks.map((p) => ({
+        home: p[homeField],
+        away: p[awayField],
+      }));
+      results = await loadResultsForDate(dateIso, sport, pendingPairs);
     } catch {
       results = [];
     }

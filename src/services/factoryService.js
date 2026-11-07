@@ -80,10 +80,52 @@ async function runFactoryCycleNow(options = {}) {
         : null;
 
     const latamFootballOnly = options.latamFootballOnly === true;
+    const skipLatamFirst =
+      String(process.env.FACTORY_SKIP_LATAM_FIRST || "").toLowerCase() === "true";
+
+    /** LATAM primero (secuencial): reserva cupo con BetPlay/MX/Arg antes del volcado EU de soccer/all. */
+    let latamPipelineResult = null;
+    if (!latamFootballOnly && !skipLatamFirst) {
+      try {
+        latamPipelineResult = await runPredictionPipeline({
+          sport: "football",
+          matchDate,
+          latamOnly: true,
+        });
+      } catch (error) {
+        logger.warn(`Pipeline LATAM previo falló: ${error.message}`);
+      }
+    }
+
+    /**
+     * Tras un pase LATAM exitoso, NO repetir fútbol global (soccer/all):
+     * gastaba el cupo en EU y dejaba fuera clásicos CO (América–Cali, etc.).
+     * Opt-in al pase global: FACTORY_FOOTBALL_GLOBAL_PASS=true
+     */
+    const allowGlobalFootball =
+      String(process.env.FACTORY_FOOTBALL_GLOBAL_PASS || "false").toLowerCase() === "true";
+    const latamOk =
+      latamPipelineResult &&
+      !latamPipelineResult.skipped_daily_cap &&
+      ((latamPipelineResult.free || 0) + (latamPipelineResult.vip || 0) > 0 ||
+        (latamPipelineResult.fixtures_total || 0) > 0);
 
     const pipelineJobs = latamFootballOnly
       ? [runPredictionPipeline({ sport: "football", matchDate, latamOnly: true })]
-      : sports.map((sport) => runPredictionPipeline({ sport, matchDate }));
+      : sports
+          .filter((sport) => {
+            if (sport !== "football") return true;
+            if (skipLatamFirst) return true;
+            if (allowGlobalFootball) return true;
+            if (latamOk) {
+              logger.info(
+                "[factory] omitiendo 2º pase football global (LATAM ya cubrió el día; FACTORY_FOOTBALL_GLOBAL_PASS=true para forzar)",
+              );
+              return false;
+            }
+            return true;
+          })
+          .map((sport) => runPredictionPipeline({ sport, matchDate }));
 
     const [pipelineSettled, news, sourceHealth] = await Promise.all([
       Promise.allSettled(pipelineJobs),
@@ -100,10 +142,14 @@ async function runFactoryCycleNow(options = {}) {
       .filter((r) => r.status === "fulfilled")
       .map((r) => r.value);
 
+    if (latamPipelineResult) {
+      pipelineBySport.unshift(latamPipelineResult);
+    }
+
     const pipeline = pipelineBySport.reduce(
       (acc, current) => {
-        acc.free += current.free;
-        acc.vip += current.vip;
+        acc.free += current.free || 0;
+        acc.vip += current.vip || 0;
         acc.published_free += current.published_free || 0;
         acc.published_vip += current.published_vip || 0;
         acc.by_sport.push(current);

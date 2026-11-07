@@ -43,6 +43,9 @@ function isPlaceholderTeam(name = "") {
   return PLACEHOLDER_TEAMS.has(n);
 }
 
+const LOW_VALUE_FIXTURE_RE =
+  /\b(fa cup|efl trophy|vanarama|national league|amistoso|friendly|club friendly|u-?21|u-?19|u-?18|youth|reserve)\b/i;
+
 /** Partido usable para tips pre-partido: equipos reales, no finalizado. */
 function isUsableUpcomingFixture(fixture = {}) {
   const home = fixture.homeTeam || fixture.home_team_name || "";
@@ -55,6 +58,9 @@ function isUsableUpcomingFixture(fixture = {}) {
 
   const date = String(fixture.match_date || fixture.date || "").slice(0, 10);
   if (date && !/^\d{4}-\d{2}-\d{2}$/.test(date)) return false;
+
+  const leagueBlob = `${fixture.league || ""} ${home} ${away}`;
+  if (LOW_VALUE_FIXTURE_RE.test(leagueBlob)) return false;
 
   return true;
 }

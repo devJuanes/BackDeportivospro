@@ -10,6 +10,8 @@ const WEEKLY_DAYS = Number(process.env.VIP_WEEKLY_DAYS || 7);
 const MIN_TOPUP_USD = Number(process.env.VIP_MIN_TOPUP_USD || 1);
 /** Tasa fallback COP/USD si PayMatuByte no responde. */
 const FALLBACK_COP_PER_USD = Number(process.env.VIP_COP_PER_USD || 4000);
+/** Monedas de billetera por 1 USD recargado. */
+const COINS_PER_USD = Number(process.env.VIP_COINS_PER_USD || 1000);
 
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
 const MS_PER_MINUTE = 60 * 1000;
@@ -64,6 +66,17 @@ function estimateCop(amountUsd, rate = FALLBACK_COP_PER_USD) {
   return Math.round(usd * r);
 }
 
+/** Monedas a acreditar por un monto USD (1 USD = 1000 monedas). */
+function coinsPerUsd() {
+  return COINS_PER_USD > 0 ? COINS_PER_USD : 1000;
+}
+
+function coinsForUsd(amountUsd) {
+  const usd = Number(amountUsd);
+  if (!Number.isFinite(usd) || usd <= 0) return 0;
+  return Math.max(0, Math.round(usd * coinsPerUsd()));
+}
+
 function formatVipDuration(totalMinutes) {
   const mins = Math.max(0, Math.floor(Number(totalMinutes) || 0));
   const days = Math.floor(mins / (24 * 60));
@@ -81,6 +94,7 @@ function publicPricing(copPerUsd = FALLBACK_COP_PER_USD) {
     weeklyDays: weeklyDays(),
     minTopupUsd: minTopupUsd(),
     minutesPerUsd: minutesPerUsd(),
+    coinsPerUsd: coinsPerUsd(),
     copPerUsd: rate,
     topupPresetsUsd: [1, 2, 5, 10, 20],
     plans: {
@@ -115,9 +129,12 @@ module.exports = {
   minutesForPlan,
   usdForPlan,
   estimateCop,
+  coinsPerUsd,
+  coinsForUsd,
   formatVipDuration,
   publicPricing,
   FALLBACK_COP_PER_USD,
+  COINS_PER_USD,
   MS_PER_DAY,
   MS_PER_MINUTE,
 };

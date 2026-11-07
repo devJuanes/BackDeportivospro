@@ -26,6 +26,7 @@ const {
   minTopupUsd,
   formatVipDuration,
   estimateCop,
+  coinsForUsd,
   FALLBACK_COP_PER_USD,
 } = require("../config/vipPricing");
 
@@ -77,6 +78,7 @@ async function resolveCheckoutContext(payment) {
       reference: checkout.reference || paymentId,
       userId: checkout.userId,
       minutes: checkout.minutes,
+      amountUsd: Number(checkout.amountUsd) || 0,
       source: "db",
     };
   }
@@ -86,6 +88,7 @@ async function resolveCheckoutContext(payment) {
       const link = await retrievePaymentLink(paymentLinkId);
       const userId = metaString(link.metadata, "userId");
       const minutes = Number(metaString(link.metadata, "minutes"));
+      const amountUsd = Number(metaString(link.metadata, "amountUsd")) || 0;
       const reference =
         metaString(link.metadata, "reference") || paymentId || paymentLinkId;
       if (userId && Number.isFinite(minutes) && minutes > 0) {
@@ -94,6 +97,7 @@ async function resolveCheckoutContext(payment) {
           reference,
           userId,
           minutes,
+          amountUsd,
           source: "payment_link",
         };
       }
@@ -105,10 +109,18 @@ async function resolveCheckoutContext(payment) {
   // Último recurso: metadata en el payment (algunos entornos la copian)
   const userId = metaString(payment?.metadata, "userId");
   const minutes = Number(metaString(payment?.metadata, "minutes"));
+  const amountUsd = Number(metaString(payment?.metadata, "amountUsd")) || 0;
   const reference =
     metaString(payment?.metadata, "reference") || paymentId || paymentLinkId;
   if (userId && Number.isFinite(minutes) && minutes > 0) {
-    return { paymentLinkId, reference, userId, minutes, source: "payment_meta" };
+    return {
+      paymentLinkId,
+      reference,
+      userId,
+      minutes,
+      amountUsd,
+      source: "payment_meta",
+    };
   }
 
   return null;
@@ -122,15 +134,20 @@ async function grantFromApprovedPayment(payment) {
       alreadyRedeemed: false,
       vipExpiresAt: null,
       minutes: 0,
+      coins: 0,
+      amountUsd: 0,
       error: "Checkout VIP no encontrado para este payment_link_id",
     };
   }
 
+  // 1 USD de recarga → 1000 monedas en saldo.
+  const coins = coinsForUsd(ctx.amountUsd);
   const r = await grantVipMinutes(
     ctx.userId,
     ctx.reference,
     payment.id,
     ctx.minutes,
+    { coins },
   );
 
   if (ctx.paymentLinkId && (r.granted || r.alreadyRedeemed)) {
@@ -141,7 +158,14 @@ async function grantFromApprovedPayment(payment) {
     }
   }
 
-  return { ...r, error: null, source: ctx.source, userId: ctx.userId };
+  return {
+    ...r,
+    error: null,
+    source: ctx.source,
+    userId: ctx.userId,
+    amountUsd: ctx.amountUsd || 0,
+    coins: r.coins || (r.granted ? coins : 0),
+  };
 }
 
 function getLandapayStatus(_req, res) {
@@ -331,10 +355,7 @@ async function confirmLandapayReturn(req, res) {
     const paymentLinkIdBody = String(
       req.body?.paymentLinkId || req.body?.payment_link_id || "",
     ).trim();
-    const userId = String(req.body?.userId || "").trim();
-    if (!isValidUserId(userId)) {
-      return res.status(400).json({ error: "userId inválido" });
-    }
+    let userId = String(req.body?.userId || "").trim();
     if (!paymentId) {
       return res.status(400).json({ error: "paymentId requerido" });
     }
@@ -346,6 +367,14 @@ async function confirmLandapayReturn(req, res) {
     const stored =
       (paymentLinkId && (await findCheckoutByPaymentLinkId(paymentLinkId))) ||
       (await findCheckoutByPaymentId(paymentId));
+
+    // Si el front aún no tiene sesión, resolvemos el dueño desde el checkout.
+    if (!isValidUserId(userId) && stored?.userId) {
+      userId = String(stored.userId);
+    }
+    if (!isValidUserId(userId)) {
+      return res.status(400).json({ error: "userId inválido" });
+    }
     if (stored?.userId && stored.userId !== userId) {
       return res.status(403).json({
         error: "Este pago no corresponde a tu cuenta.",
@@ -389,9 +418,10 @@ async function confirmLandapayReturn(req, res) {
       reference: stored?.reference || null,
       granted,
       alreadyRedeemed,
-      waitingWebhook: false,
+      waitingWebhook: status === "pending" || (status === "approved" && !done),
       vipExpiresAt,
       minutes,
+      amountUsd: stored?.amountUsd || 0,
       duration: formatVipDuration(minutes),
       paid: done,
       error: grantError || undefined,
