@@ -523,7 +523,20 @@ async function settleRowsForTable(table, config) {
 /**
  * Una pasada de liquidación + sync de marcadores (planta + live + cola API).
  */
+/** Evita pasadas solapadas del cron (cada minuto): multiplicaban las llamadas a ESPN. */
+let settleRunning = false;
+
 async function settlePendingPickResultsOnce() {
+  if (settleRunning) return { skipped: true, reason: "settle_busy" };
+  settleRunning = true;
+  try {
+    return await settlePendingPickResultsImpl();
+  } finally {
+    settleRunning = false;
+  }
+}
+
+async function settlePendingPickResultsImpl() {
   const { isAutoSettleEnabled } = require("./factoryService");
   if (!isAutoSettleEnabled()) {
     return { skipped: true, reason: "auto_settle_disabled" };
