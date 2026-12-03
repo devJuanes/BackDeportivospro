@@ -7,6 +7,8 @@ const {
   normalizePickLabel,
   fixtureTierDedupeKey,
   marketDedupeKey,
+  pickHomeTeam,
+  pickAwayTeam,
 } = require("./predictionDedupe");
 
 function getMaxPicksPerMatch() {
@@ -41,12 +43,60 @@ function marketFamily(label = "") {
   if (/\b(btts|ambos|gg|ambas)\b/.test(p) || /marcan/.test(p)) return "btts";
   if (/corner|esquin|tiro(s)? de esquina/.test(p)) return "corners";
   if (/tarjeta|card|amonest/.test(p)) return "cards";
-  if (/handicap|asian|asiatico/.test(p)) return "handicap";
-  if (/over|under|mas de|menos de|\d+\.\d+/.test(p)) return "totals";
-  if (/victoria|1x2|gana |win |doble oportunidad|1x|x2/.test(p)) return "1x2";
+  // Hándicap / spread / puck line / run line / "gana por 2+": mismo ángulo de margen.
+  if (
+    /handicap|asian|asiatico|spread|puck ?line|run ?line|por \d+\+|por mas de \d/.test(p) ||
+    /(^|\s)[+-]\d+(\.\d+)?(\s|$)/.test(p)
+  ) {
+    return "handicap";
+  }
+  if (/over|under|mas de|menos de|total|\d+\.\d+/.test(p)) return "totals";
+  // "gana", "ganador", "ganara", "victoria", "doble oportunidad", moneyline… = resultado.
+  if (/gana|victoria|1x2|\bwin|moneyline|doble oportunidad|\b1x\b|\bx2\b|\b12\b|empate|draw/.test(p)) {
+    return "1x2";
+  }
   if (/set|game|break|ace/.test(p)) return "tennis";
   if (/punto|quarter|rebote|triple/.test(p)) return "basket";
   return "other";
+}
+
+/** Periodo del mercado (1T, 1Q, 1er periodo…): un total de 1Q no es el total del partido. */
+function marketPeriod(label = "") {
+  const p = normalizePickLabel(label);
+  const m = p.match(/\b([1-4])\s?(q|t|h|p)\b|\b(primer|segundo|1er|2do)\s(tiempo|cuarto|periodo|mitad|set)\b|\b(1st|2nd)\s(half|quarter|period)\b/);
+  if (!m) return "";
+  return normalizePickLabel(m[0]).replace(/\s+/g, "");
+}
+
+/**
+ * Clave canónica anti-duplicados: mismo partido + mismo ángulo de mercado.
+ * "Colorado gana", "Colorado ganador (incl. OT)" y "Victoria Colorado" → misma clave.
+ * Mercados desconocidos ("other") usan el texto normalizado para no bloquear ángulos distintos.
+ * Se guarda en la columna `dedupe_key` (índice UNIQUE en BD).
+ */
+function canonicalDedupeKey(pick) {
+  const fixture = fixtureTierDedupeKey(pick);
+  const label = pickLabel(pick);
+  if (!fixture || !label) return null;
+  const fam = marketFamily(label);
+  const period = marketPeriod(label);
+  const market = fam === "other" ? `other:${normalizePickLabel(label)}` : fam;
+  return `${fixture}|${period ? `${period}:` : ""}${market}`;
+}
+
+/** Ángulo de mercado = periodo + familia (para el tope de N tips distintos por partido). */
+function marketAngle(label = "") {
+  const fam = marketFamily(label);
+  const period = marketPeriod(label);
+  return period ? `${period}:${fam}` : fam;
+}
+
+/** true si el pick no trae nombres reales de equipos (evita filas "Local vs Visitante"). */
+function hasRealTeams(pick) {
+  const bad = /^(local|visitante|home|away|tbd|tba|n\/?a)?$/i;
+  const h = String(pickHomeTeam(pick) || "").trim();
+  const a = String(pickAwayTeam(pick) || "").trim();
+  return !bad.test(h) && !bad.test(a) && h.toLowerCase() !== a.toLowerCase();
 }
 
 function pickConfidence(pick) {
@@ -84,8 +134,8 @@ function shouldAcceptPickForFixture({ existingPicks = [], candidate, tier = "fre
   const conf = pickConfidence(candidate);
   if (list.length >= 1 && conf < getSecondPickMinConfidence(tier)) return false;
 
-  const fam = marketFamily(pickLabel(candidate));
-  const used = new Set(list.map((p) => marketFamily(pickLabel(p))));
+  const fam = marketAngle(pickLabel(candidate));
+  const used = new Set(list.map((p) => marketAngle(pickLabel(p))));
   if (used.has(fam)) return false;
 
   return true;
@@ -162,11 +212,11 @@ function collapsePicksForDisplay(picks = []) {
       .filter((p) => !isSettledPick(p))
       .sort((a, b) => pickRank(b) - pickRank(a));
     const kept = [...settled];
-    const usedFam = new Set(settled.map((p) => marketFamily(pickLabel(p))));
+    const usedFam = new Set(settled.map((p) => marketAngle(pickLabel(p))));
     const usedLabel = new Set(settled.map((p) => normalizePickLabel(pickLabel(p))));
     for (const candidate of pending) {
       if (kept.length >= Math.max(max, settled.length)) break;
-      const fam = marketFamily(pickLabel(candidate));
+      const fam = marketAngle(pickLabel(candidate));
       const lab = normalizePickLabel(pickLabel(candidate));
       if (usedLabel.has(lab) || usedFam.has(fam)) continue;
       usedFam.add(fam);
@@ -189,6 +239,9 @@ module.exports = {
   getDailyCap,
   getSecondPickMinConfidence,
   marketFamily,
+  marketAngle,
+  canonicalDedupeKey,
+  hasRealTeams,
   shouldAcceptPickForFixture,
   selectTopPicksPerFixture,
   collapsePicksForDisplay,

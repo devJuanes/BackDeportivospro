@@ -55,6 +55,11 @@ function isPlausibleScore(sport, homeGoals, awayGoals, minute = 0) {
     if (hg > 7 || ag > 7) return false;
     return true;
   }
+  if (s === "american_football" || s === "nfl") {
+    if (hg > 80 || ag > 80) return false;
+    if (m > 80) return false;
+    return true;
+  }
   return hg <= 50 && ag <= 50;
 }
 

@@ -4,6 +4,7 @@ const app = require("./app");
 const logger = require("./utils/logger");
 const { bootstrapDatabase, bootstrapFactoryInBackground } = require("./database/bootstrap");
 const { startCronJobs } = require("./jobs/cronJobs");
+const { startSupportAlertJob } = require("./jobs/supportAlertJob");
 const { initWhatsApp } = require("./config/whatsapp");
 
 const port = Number.parseInt(process.env.PORT, 10) || 3000;
@@ -19,6 +20,7 @@ async function bootstrap() {
 
   initWhatsApp();
   startCronJobs();
+  startSupportAlertJob();
 
   app.listen(port, () => {
     logger.info(`Servidor ejecutándose en puerto ${port}`);

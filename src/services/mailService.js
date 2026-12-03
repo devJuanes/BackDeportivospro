@@ -203,6 +203,10 @@ async function sendMail({
   headers = {},
   attachments = [],
   category = "transactional",
+  from,
+  fromName,
+  replyTo,
+  envelopeFrom,
 }) {
   const t = await getTransporter();
   const c = getSmtpConfig();
@@ -212,15 +216,19 @@ async function sendMail({
   }
 
   const messageId = buildMessageId(to);
+  const fromAddr = String(from || c.from || "").trim();
+  const name = String(fromName || c.fromName || "Winquina").trim();
+  const reply = String(replyTo || c.replyTo || fromAddr || "").trim();
+  const envelopeSender = String(envelopeFrom || c.from || fromAddr).trim();
   const unsubscribeMailto = `mailto:${c.supportEmail}?subject=${encodeURIComponent(
     "Unsubscribe Winquina",
   )}`;
 
   try {
     const info = await t.sendMail({
-      from: `"${c.fromName}" <${c.from}>`,
+      from: `"${name}" <${fromAddr}>`,
       to,
-      replyTo: c.replyTo || c.from,
+      replyTo: reply || fromAddr,
       subject,
       text,
       html,
@@ -246,7 +254,7 @@ async function sendMail({
       },
       // Evita que algunos filtros marquen el mensaje como bulk marketing
       envelope: {
-        from: c.from,
+        from: envelopeSender,
         to,
       },
     });
@@ -386,9 +394,97 @@ async function sendPasswordResetEmail(email, { code, resetUrl }) {
   });
 }
 
+const CATEGORY_LABELS = {
+  cuenta: "Cuenta",
+  pronosticos: "Pronósticos",
+  vip: "VIP",
+  pagos: "Pagos",
+  comunidad: "Comunidad",
+  otro: "Otro",
+};
+
+/**
+ * Avisa al equipo cuando se abre un ticket.
+ * El From real es la cuenta SMTP (Gmail rechaza o tira a spam un From de otro dominio).
+ * Reply-To queda en el usuario, o en soporte@winquina.com si no hay correo.
+ */
+async function sendSupportTicketAlert(ticket) {
+  const c = getSmtpConfig();
+  const to = String(
+    process.env.SUPPORT_NOTIFY_EMAIL || "contacto@devjuanes.com",
+  ).trim();
+  const deskEmail = String(
+    process.env.SUPPORT_FROM_EMAIL || "soporte@winquina.com",
+  ).trim();
+  const fromEmail = c.from || deskEmail;
+  const subjectText = String(ticket?.subject || "Sin asunto").trim();
+  const message = String(ticket?.body || ticket?.message || "").trim();
+  const categoryKey = String(ticket?.category || "otro").toLowerCase();
+  const category = CATEGORY_LABELS[categoryKey] || categoryKey;
+  const userName = String(ticket?.user_name || ticket?.name || "Usuario").trim();
+  const userEmail = String(ticket?.user_email || ticket?.email || "").trim();
+  const ticketId = String(ticket?.id || "").trim();
+  const shortId = ticketId ? ticketId.replace(/-/g, "").slice(0, 8).toUpperCase() : "";
+
+  const subject = shortId
+    ? `[Soporte] ${subjectText} (#${shortId})`
+    : `[Soporte] ${subjectText}`;
+
+  const text = [
+    "Nuevo ticket de soporte en Winquina",
+    "",
+    shortId ? `Ticket: #${shortId}` : "",
+    `Usuario: ${userName}`,
+    userEmail ? `Correo: ${userEmail}` : "",
+    `Categoría: ${category}`,
+    `Asunto: ${subjectText}`,
+    "",
+    message,
+    "",
+    "Responde este correo para escribirle al usuario.",
+    `Bandeja de soporte: ${deskEmail}`,
+    `— ${fromEmail}`,
+  ]
+    .filter((line) => line !== "")
+    .join("\n");
+
+  const bodyHtml = escapeHtml(message).replace(/\n/g, "<br>");
+  const html = buildTransactionalHtml({
+    brand: "Winquina Soporte",
+    title: "Nuevo ticket",
+    introHtml: bodyHtml || "Sin mensaje.",
+    rows: [
+      shortId ? { label: "Ticket", value: `#${shortId}`, mono: true } : null,
+      { label: "Usuario", value: userName },
+      userEmail ? { label: "Correo", value: userEmail } : null,
+      { label: "Categoría", value: category },
+      { label: "Asunto", value: subjectText },
+    ].filter(Boolean),
+    note: "Responde este correo para escribirle al usuario.",
+    logoCid: null,
+    supportEmail: deskEmail,
+  });
+
+  return sendMail({
+    to,
+    subject,
+    text,
+    html,
+    category: "support-ticket",
+    from: fromEmail,
+    fromName: "Winquina Soporte",
+    replyTo: userEmail || deskEmail,
+    envelopeFrom: c.from || fromEmail,
+    headers: {
+      "X-Winquina-Purpose": "support-ticket",
+    },
+  });
+}
+
 module.exports = {
   isSmtpConfigured,
   sendMail,
   sendVerificationCodeEmail,
   sendPasswordResetEmail,
+  sendSupportTicketAlert,
 };

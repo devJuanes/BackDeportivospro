@@ -1,4 +1,7 @@
-"""Deploy admin API + factory settle power to api.picks.matupicks.app."""
+"""Deploy admin API to the live PM2 app at /root/apps/BackDeportivospro.
+
+Do NOT overwrite src/app.js wholesale — prod may miss newer route modules.
+"""
 import os
 import sys
 from pathlib import Path
@@ -7,25 +10,34 @@ import paramiko
 
 HOST = "13.140.160.248"
 PASSWORD = os.environ.get("DEPLOY_SSH_PASSWORD", "")
-APP = "/var/www/backdeportivospro"
+APP = "/root/apps/BackDeportivospro"
 ROOT = Path(__file__).resolve().parent.parent
 
 FILES = [
-    "src/app.js",
     "src/routes/adminRoutes.js",
     "src/controllers/adminController.js",
     "src/controllers/factoryController.js",
     "src/services/factoryService.js",
+    "src/services/adminPortalService.js",
     "src/services/pickSettlementService.js",
     "src/services/liveSettlementService.js",
+    "src/utils/adminHttpAuth.js",
     "src/utils/preserveSettledOutcome.js",
     "src/utils/liveScoreMatch.js",
+    "src/utils/userAuth.js",
+    "src/utils/safeLine.js",
+    "src/utils/liveScoreMatch.js",
+    "src/services/predictionAgentService.js",
+    "src/services/aiForecastService.js",
+    "src/services/predictionEngine.js",
+    "src/services/sportsService.js",
+    "src/scripts/softenPendingLines.js",
+    "src/routes/supportRoutes.js",
+    "src/controllers/supportTicketController.js",
     "src/database/migrateFactory.js",
     "src/database/admin_ops.sql",
+    "src/database/admin_is_admin.sql",
     "src/database/app_modal_campaigns.sql",
-    "src/database/vip_requests.sql",
-    "src/controllers/vipRequestController.js",
-    "src/routes/vipRequestRoutes.js",
 ]
 
 
@@ -45,7 +57,14 @@ def main():
         sys.exit("DEPLOY_SSH_PASSWORD required")
     c = paramiko.SSHClient()
     c.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-    c.connect(HOST, username="root", password=PASSWORD, timeout=60, allow_agent=False, look_for_keys=False)
+    c.connect(
+        HOST,
+        username="root",
+        password=PASSWORD,
+        timeout=60,
+        allow_agent=False,
+        look_for_keys=False,
+    )
     sftp = c.open_sftp()
     for rel in FILES:
         local = ROOT / rel
@@ -69,8 +88,10 @@ node -e "require('dotenv').config(); require('./src/database/migrateFactory').ru
 pm2 restart backdeportivospro --update-env
 sleep 5
 curl -fsS http://127.0.0.1:3009/health; echo
-curl -fsS -o /tmp/admin_me.json -w "%{{http_code}}" http://127.0.0.1:3009/api/admin/me; echo
-cat /tmp/admin_me.json; echo
+curl -s -o /tmp/admin_tips.json -w "%{{http_code}}" "http://127.0.0.1:3009/api/admin/tips?tier=free"; echo
+curl -s -o /tmp/admin_support.json -w "%{{http_code}}" "http://127.0.0.1:3009/api/admin/support-tickets"; echo
+head -c 160 /tmp/admin_tips.json; echo
+head -c 160 /tmp/admin_support.json; echo
 """,
         240,
     )

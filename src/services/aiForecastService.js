@@ -15,6 +15,7 @@ const {
   filterFixturesForTips,
   passesQualityGate,
 } = require("../utils/fixtureQuality");
+const { canonSport, softenPick, sportSafetyNote } = require("../utils/safeLine");
 
 function isAiEnabled() {
   if (process.env.FACTORY_AI_ENABLED !== "true") return false;
@@ -158,20 +159,24 @@ function sanitizePick(pick, tier, fixture) {
   if (!raw || looksLikeDrawNoBet(raw)) {
     const home = fixture?.homeTeam || "local";
     const sport = String(fixture?.sport || "football").toLowerCase();
-    if (sport === "basketball") {
-      return tier === "vip" ? "Local -2.5 handicap" : "Más de 159.5 puntos";
+    const kind = canonSport(sport);
+    if (kind === "basketball") {
+      return tier === "vip" ? "Más de 212.5 puntos" : "Más de 208.5 puntos";
     }
-    if (sport === "tennis") {
-      return tier === "vip" ? "Ganador 2-0 sets" : "Más de 20.5 games";
+    if (kind === "tennis") {
+      return tier === "vip" ? "Ganador del partido" : "Más de 19.5 games";
     }
-    if (sport === "hockey") {
-      return tier === "vip" ? "Más de 5.5 goles" : "Más de 4.5 goles";
+    if (kind === "hockey") {
+      return "Más de 4.5 goles";
+    }
+    if (kind === "american_football") {
+      return tier === "vip" ? "Ganador del partido: favorito" : "Más de 41.5 puntos";
     }
     return tier === "vip"
       ? `Victoria ${home} — mercado 1X2`
       : "Más de 1.5 goles";
   }
-  return raw;
+  return softenPick(raw, fixture?.sport);
 }
 
 function buildPrompt(fixture) {
@@ -184,6 +189,7 @@ function buildPrompt(fixture) {
     "Si no hay edge claro, free/vip = []. No inventes tips genéricos.",
     "Cada tip con análisis concreto (estilo, ritmo, motivación, riesgos).",
     `Mercados: ${marketHints}`,
+    sportSafetyNote(sport),
     "NO uses Draw No Bet ni DNB. Lenguaje Play Store safe (tips/consejos; nunca CTAs de apuestas).",
     "Confidence realista (free 62-78, vip 74-90). VIP distinto y con más edge que FREE.",
     "",

@@ -13,7 +13,8 @@ async function getVipPredictions(limit = 100, filters = {}) {
     : ["vip", "premium", "super", "top"];
   const all = [];
   for (const tier of tiers) {
-    const rows = await getPredictions(Math.ceil(limit / tiers.length) + 10, {
+    // Límite completo por tier: antes limit/4 (+10) → el pipeline solo "veía" 135 VIP y reinsertaba el resto.
+    const rows = await getPredictions(limit, {
       tier,
       todayOnly: filters.todayOnly,
       date: filters.date,
