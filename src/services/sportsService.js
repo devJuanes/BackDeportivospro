@@ -152,7 +152,37 @@ function espnHeaders() {
   };
 }
 
-async function fetchEspnJson(url, timeout = 15000) {
+/**
+ * Anti-bloqueo ESPN. La liquidación (cron cada minuto) pedía el mismo scoreboard
+ * varias veces por segundo (una vez por tabla/fecha/deporte) y ESPN bloqueó la IP
+ * del VPS con 403 → sin fixtures → la fábrica dejó de generar pronósticos.
+ * - Caché por URL (hoy/futuro: ESPN_CACHE_TTL_MS, default 90 s; días pasados: 15 min).
+ * - Peticiones iguales en curso comparten la misma promesa.
+ * - Tras un 403/429: pausa global ESPN_BLOCK_COOLDOWN_MS (default 10 min) sin llamar.
+ */
+const espnCache = new Map(); // url → { data, expires }
+const espnInflight = new Map(); // url → Promise
+let espnBlockedUntil = 0;
+let espnBlockLoggedAt = 0;
+
+function espnTtlFor(url) {
+  const fresh = Number.parseInt(process.env.ESPN_CACHE_TTL_MS || "90000", 10) || 90000;
+  const m = String(url).match(/dates=(\d{8})/);
+  if (!m) return fresh;
+  const today = isoDateToCompact(formatDateInTimezone(new Date(), getFactoryTimezone()));
+  return m[1] < today ? 15 * 60 * 1000 : fresh;
+}
+
+function espnCooldownError() {
+  const err = new Error(
+    `ESPN en pausa por bloqueo (403/429) hasta ${new Date(espnBlockedUntil).toISOString()}`
+  );
+  err.code = "ESPN_COOLDOWN";
+  err.response = { status: 403 };
+  return err;
+}
+
+async function fetchEspnJsonUncached(url, timeout) {
   let lastError;
   for (let attempt = 1; attempt <= 2; attempt += 1) {
     try {
@@ -175,13 +205,49 @@ async function fetchEspnJson(url, timeout = 15000) {
         throw error;
       }
       if (status === 403 || status === 429) {
-        await new Promise((r) => setTimeout(r, 400 * attempt));
-        continue;
+        if (attempt === 1) {
+          await new Promise((r) => setTimeout(r, 1500));
+          continue;
+        }
+        const cooldown =
+          Number.parseInt(process.env.ESPN_BLOCK_COOLDOWN_MS || `${10 * 60 * 1000}`, 10) || 600000;
+        espnBlockedUntil = Date.now() + cooldown;
+        logger.warn(`ESPN respondió ${status}: pausa de ${Math.round(cooldown / 60000)} min sin llamadas.`);
+        throw error;
       }
       throw error;
     }
   }
   throw lastError;
+}
+
+async function fetchEspnJson(url, timeout = 15000) {
+  const now = Date.now();
+  const hit = espnCache.get(url);
+  if (hit && hit.expires > now) return hit.data;
+
+  if (now < espnBlockedUntil) {
+    // Mejor un dato algo viejo que nada mientras dura la pausa.
+    if (hit) return hit.data;
+    if (now - espnBlockLoggedAt > 60000) {
+      espnBlockLoggedAt = now;
+      logger.warn(espnCooldownError().message);
+    }
+    throw espnCooldownError();
+  }
+
+  if (espnInflight.has(url)) return espnInflight.get(url);
+  const p = fetchEspnJsonUncached(url, timeout)
+    .then((data) => {
+      espnCache.set(url, { data, expires: Date.now() + espnTtlFor(url) });
+      if (espnCache.size > 500) {
+        for (const [k, v] of espnCache) if (v.expires <= Date.now()) espnCache.delete(k);
+      }
+      return data;
+    })
+    .finally(() => espnInflight.delete(url));
+  espnInflight.set(url, p);
+  return p;
 }
 
 async function fetchEspnScoreboardRaw(sport = "football", dateIso = null) {
