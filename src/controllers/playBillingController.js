@@ -5,6 +5,8 @@ const {
   playBillingEnabled,
   verifyPurchase,
   acknowledgeSubscription,
+  acknowledgeProduct,
+  consumeProduct,
 } = require("../services/googlePlayBillingService");
 const { formatVipDuration } = require("../config/vipPricing");
 
@@ -104,20 +106,28 @@ async function verifyPlayPurchase(req, res) {
     }
 
     const minutes = verified.grant.minutes;
+    const coins = Math.max(0, Math.round(Number(verified.grant.coins) || 0));
     const reference = `play:${purchaseToken}`;
     const r = await grantVipMinutes(
       userId,
       reference,
       orderId || purchaseToken,
       minutes,
+      { coins },
     );
 
     if (verified.kind === "subscription") {
       await acknowledgeSubscription({ packageName, productId, purchaseToken });
+    } else if (verified.kind === "product") {
+      await acknowledgeProduct({ packageName, productId, purchaseToken });
+      // Recargas: consumir para poder volver a comprar el mismo SKU.
+      if (verified.grant.plan === "topup") {
+        await consumeProduct({ packageName, productId, purchaseToken });
+      }
     }
 
     logger.info(
-      `[play] verify ok user=${userId} pkg=${packageName} sku=${productId} plan=${verified.grant.plan} granted=${r.granted} redeemed=${r.alreadyRedeemed}`,
+      `[play] verify ok user=${userId} pkg=${packageName} sku=${productId} plan=${verified.grant.plan} coins=+${coins} granted=${r.granted} redeemed=${r.alreadyRedeemed}`,
     );
 
     return res.json({
@@ -126,6 +136,8 @@ async function verifyPlayPurchase(req, res) {
       alreadyRedeemed: r.alreadyRedeemed,
       vipExpiresAt: r.vipExpiresAt,
       minutes: r.minutes,
+      coins: r.coins ?? coins,
+      amountUsd: verified.grant.amountUsd || null,
       duration: formatVipDuration(r.minutes),
       plan: verified.grant.plan,
       productId,
@@ -134,8 +146,17 @@ async function verifyPlayPurchase(req, res) {
     });
   } catch (e) {
     logger.error("[play] verify error", e);
+    const raw = String(e.message || "");
+    let error = raw || "Error al verificar compra Play";
+    if (/androidpublisher|has not been used|API has not been used/i.test(raw)) {
+      error =
+        "Google Play Android Developer API no está habilitada en el proyecto del servidor. Actívala y vuelve a intentar.";
+    } else if (/permission|insufficient|403/i.test(raw) && /play|android/i.test(raw)) {
+      error =
+        "La cuenta de servicio no tiene permiso en Play Console para validar compras.";
+    }
     return res.status(e.status && e.status < 500 ? e.status : 500).json({
-      error: e.message || "Error al verificar compra Play",
+      error,
     });
   }
 }

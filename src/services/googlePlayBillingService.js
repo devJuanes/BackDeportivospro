@@ -1,7 +1,11 @@
 const fs = require("fs");
 const path = require("path");
 const logger = require("../utils/logger");
-const { minutesForPlan } = require("../config/vipPricing");
+const {
+  minutesForPlan,
+  minutesForUsd,
+  coinsForUsd,
+} = require("../config/vipPricing");
 
 /**
  * Validación server-side de compras Google Play.
@@ -10,10 +14,10 @@ const { minutesForPlan } = require("../config/vipPricing");
  * Env:
  *  PLAY_BILLING_ENABLED=true
  *  PLAY_SERVICE_ACCOUNT_JSON=<json o ruta a archivo>
- *  PLAY_ALLOWED_PACKAGES=com.matubyte.MatuPicks,com.winquina.app
+ *  PLAY_ALLOWED_PACKAGES=com.devjuanes.dportivospro,com.matubyte.MatuPicks
  *  PLAY_SKU_MONTHLY=matupicks_vip_monthly
  *  PLAY_SKU_WEEKLY=matupicks_vip_weekly
- *  PLAY_SKU_MAP={"com.winquina.app":{"monthly":"winquina_vip_monthly","weekly":"winquina_vip_weekly"}}
+ *  PLAY_SKU_MAP={"com.winquina.app":{"monthly":"...","weekly":"...","topups":{"5":"..."}}}
  */
 
 function playBillingEnabled() {
@@ -45,7 +49,12 @@ function skuMap() {
   }
 }
 
-/** productId → { plan, minutes } */
+function defaultTopupSku(amountUsd) {
+  const n = Math.round(Number(amountUsd));
+  return `matupicks_topup_${n}usd`;
+}
+
+/** productId → { plan, minutes, coins?, amountUsd? } */
 function resolveProductGrant(packageName, productId) {
   const pid = String(productId || "").trim();
   const pkg = String(packageName || "").trim();
@@ -54,34 +63,127 @@ function resolveProductGrant(packageName, productId) {
   const weekly = String(map.weekly || defaultSkuWeekly());
 
   if (pid === weekly) {
-    return { plan: "weekly", minutes: minutesForPlan("weekly"), productId: pid };
+    return {
+      plan: "weekly",
+      minutes: minutesForPlan("weekly"),
+      coins: 0,
+      productId: pid,
+    };
   }
   if (pid === monthly) {
-    return { plan: "monthly", minutes: minutesForPlan("monthly"), productId: pid };
+    return {
+      plan: "monthly",
+      minutes: minutesForPlan("monthly"),
+      coins: 0,
+      productId: pid,
+    };
   }
-  // Aliases comunes
+
+  // SKUs de prueba retirados de la tienda/UI, pero se conservan aquí para
+  // no romper verificación/historial de compras ya realizadas.
+  if (
+    pid === "matupicks_topup_test" ||
+    pid === String(map.topups?.test || "").trim()
+  ) {
+    const amountUsd = 0.5;
+    return {
+      plan: "topup",
+      amountUsd,
+      minutes: minutesForUsd(amountUsd),
+      coins: coinsForUsd(amountUsd),
+      productId: pid,
+      expectedSku: "matupicks_topup_test",
+      test: true,
+      legacy: true,
+    };
+  }
+  if (
+    pid === "matupicks_vip_test" ||
+    pid === String(map.vipTest || "").trim() ||
+    /vip[_-]?test/i.test(pid)
+  ) {
+    return {
+      plan: "weekly",
+      minutes: 24 * 60,
+      coins: 0,
+      productId: pid,
+      test: true,
+      legacy: true,
+    };
+  }
+
+  // Recargas consumibles: matupicks_topup_5usd / map.topups["5"]
+  const topupFromMap = Object.entries(map.topups || {}).find(
+    ([, sku]) => String(sku) === pid,
+  );
+  const topupMatch = pid.match(/topup[_-]?(\d+(?:\.\d+)?)(?:usd)?$/i);
+  const amountUsd = topupFromMap
+    ? Number(topupFromMap[0])
+    : topupMatch
+      ? Number(topupMatch[1])
+      : NaN;
+  if (Number.isFinite(amountUsd) && amountUsd > 0) {
+    return {
+      plan: "topup",
+      amountUsd,
+      minutes: minutesForUsd(amountUsd),
+      coins: coinsForUsd(amountUsd),
+      productId: pid,
+      expectedSku: defaultTopupSku(amountUsd),
+    };
+  }
+
+  // Aliases VIP
   if (/weekly|semana/i.test(pid)) {
-    return { plan: "weekly", minutes: minutesForPlan("weekly"), productId: pid };
+    return {
+      plan: "weekly",
+      minutes: minutesForPlan("weekly"),
+      coins: 0,
+      productId: pid,
+    };
   }
-  if (/monthly|mes|vip/i.test(pid)) {
-    return { plan: "monthly", minutes: minutesForPlan("monthly"), productId: pid };
+  if (/monthly|mes|vip/i.test(pid) && !/topup/i.test(pid)) {
+    return {
+      plan: "monthly",
+      minutes: minutesForPlan("monthly"),
+      coins: 0,
+      productId: pid,
+    };
   }
   return null;
 }
 
 function loadServiceAccount() {
-  const raw = String(process.env.PLAY_SERVICE_ACCOUNT_JSON || "").trim();
-  if (!raw) return null;
-  try {
-    if (raw.startsWith("{")) return JSON.parse(raw);
-    const filePath = path.isAbsolute(raw)
-      ? raw
-      : path.join(process.cwd(), raw);
-    return JSON.parse(fs.readFileSync(filePath, "utf8"));
-  } catch (e) {
-    logger.error(`[play] service account invalid: ${e.message}`);
-    return null;
+  const candidates = [
+    String(process.env.PLAY_SERVICE_ACCOUNT_JSON || "").trim(),
+    String(process.env.FIREBASE_SERVICE_ACCOUNT_JSON || "").trim(),
+  ].filter(Boolean);
+
+  for (const raw of candidates) {
+    try {
+      if (raw.startsWith("{")) return JSON.parse(raw);
+      const filePath = path.isAbsolute(raw)
+        ? raw
+        : path.join(process.cwd(), raw);
+      if (fs.existsSync(filePath)) {
+        return JSON.parse(fs.readFileSync(filePath, "utf8"));
+      }
+    } catch (e) {
+      logger.warn(`[play] service account candidate failed: ${e.message}`);
+    }
   }
+
+  const b64 = String(process.env.FIREBASE_SERVICE_ACCOUNT_BASE64 || "").trim();
+  if (b64) {
+    try {
+      const decoded = Buffer.from(b64, "base64").toString("utf8");
+      return JSON.parse(decoded);
+    } catch (e) {
+      logger.error(`[play] FIREBASE_SERVICE_ACCOUNT_BASE64 invalid: ${e.message}`);
+    }
+  }
+
+  return null;
 }
 
 let cachedClient = null;
@@ -205,10 +307,35 @@ async function acknowledgeSubscription({ packageName, productId, purchaseToken }
   }
 }
 
+/** Acknowledge producto one-time / consumible. */
+async function acknowledgeProduct({ packageName, productId, purchaseToken }) {
+  try {
+    const client = await getAuthClient();
+    const url = `https://androidpublisher.googleapis.com/androidpublisher/v3/applications/${encodeURIComponent(packageName)}/purchases/products/${encodeURIComponent(productId)}/tokens/${encodeURIComponent(purchaseToken)}:acknowledge`;
+    await client.request({ url, method: "POST", data: {} });
+  } catch (e) {
+    logger.warn(`[play] product acknowledge failed: ${e.message}`);
+  }
+}
+
+/** Consume para permitir recompra del mismo SKU de recarga. */
+async function consumeProduct({ packageName, productId, purchaseToken }) {
+  try {
+    const client = await getAuthClient();
+    const url = `https://androidpublisher.googleapis.com/androidpublisher/v3/applications/${encodeURIComponent(packageName)}/purchases/products/${encodeURIComponent(productId)}/tokens/${encodeURIComponent(purchaseToken)}:consume`;
+    await client.request({ url, method: "POST", data: {} });
+  } catch (e) {
+    logger.warn(`[play] product consume failed: ${e.message}`);
+  }
+}
+
 module.exports = {
   playBillingEnabled,
   allowedPackages,
   resolveProductGrant,
+  defaultTopupSku,
   verifyPurchase,
   acknowledgeSubscription,
+  acknowledgeProduct,
+  consumeProduct,
 };

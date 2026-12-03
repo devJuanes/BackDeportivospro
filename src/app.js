@@ -14,6 +14,7 @@ const escaleraRoutes = require("./routes/escaleraRoutes");
 const notificationsRoutes = require("./routes/notificationsRoutes");
 const authTrialRoutes = require("./routes/authTrialRoutes");
 const vipRequestRoutes = require("./routes/vipRequestRoutes");
+const supportRoutes = require("./routes/supportRoutes");
 const apiV1Routes = require("./routes/apiV1Routes");
 const communityRoutes = require("./routes/communityRoutes");
 const { getSupportedSports } = require("./services/sportsService");
@@ -154,11 +155,13 @@ app.use("/api/escalera", escaleraRoutes);
 app.use("/api/notifications", notificationsRoutes);
 app.use("/api/auth", authTrialRoutes);
 app.use("/api/vip", vipRequestRoutes);
+app.use("/api/support", supportRoutes);
 app.use("/api/community", communityRoutes);
 // Compatibilidad con clientes que usan prefijo por proyecto (MatuHttpClient Android).
 app.use("/api/projects/:projectId/escalera", escaleraRoutes);
 app.use("/api/projects/:projectId/notifications", notificationsRoutes);
 app.use("/api/projects/:projectId/vip", vipRequestRoutes);
+app.use("/api/projects/:projectId/support", supportRoutes);
 
 const adminRoutes = require("./routes/adminRoutes");
 app.use("/api/admin", adminRoutes);

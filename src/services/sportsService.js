@@ -16,6 +16,7 @@ const SUPPORTED_SPORTS = [
   "baseball",
   "mma",
   "hockey",
+  "american_football",
   "esports",
 ];
 
@@ -26,6 +27,7 @@ const ESPN_PATH_BY_SPORT = {
   baseball: "baseball/mlb",
   mma: "mma/ufc",
   hockey: "hockey/nhl",
+  american_football: "football/nfl",
   esports: "esports/league-of-legends",
 };
 
@@ -39,19 +41,20 @@ function getSupportedSports() {
   return SUPPORTED_SPORTS;
 }
 
-/** Deportes que ejecuta la fábrica (predictions + live monitor). Respeta FACTORY_SPORTS; si no hay env, fútbol + NBA + tenis + hockey. */
+/** Deportes que ejecuta la fábrica. Siempre incluye tenis y NFL además de lo configurado. */
 function getFactorySports() {
-  const raw = process.env.FACTORY_SPORTS;
-  if (!raw) {
-    return ["football", "basketball", "tennis", "hockey"];
-  }
+  const required = ["football", "basketball", "tennis", "hockey", "american_football"];
   const allowed = new Set(SUPPORTED_SPORTS);
+  const raw = process.env.FACTORY_SPORTS;
   const parsed = raw
-    .split(",")
-    .map((s) => s.trim().toLowerCase())
-    .filter(Boolean)
-    .filter((s) => allowed.has(s));
-  return parsed.length > 0 ? parsed : ["football"];
+    ? raw
+        .split(",")
+        .map((s) => s.trim().toLowerCase().replace(/[\s-]+/g, "_"))
+        .filter((s) => allowed.has(s))
+    : [];
+  const set = new Set(parsed.length > 0 ? parsed : required);
+  for (const sport of required) set.add(sport);
+  return [...set];
 }
 
 function validateSport(sport) {

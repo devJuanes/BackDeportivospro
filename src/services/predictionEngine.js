@@ -22,14 +22,14 @@ const MARKET_TEMPLATES = {
   },
   basketball: {
     free: [
-      { market: "Más de 159.5 puntos", baseConfidence: 63, rationale: "Ritmo medio-alto esperado." },
-      { market: "Local +4.5 handicap", baseConfidence: 62, rationale: "Cobertura contra cierre apretado." },
-      { market: "Visitante +5.5 handicap", baseConfidence: 61, rationale: "Valor por spread amplio." },
+      { market: "Más de 208.5 puntos", baseConfidence: 66, rationale: "Total por debajo del ritmo medio, más fácil de superar." },
+      { market: "Local +4.5 handicap", baseConfidence: 64, rationale: "Cobertura contra cierre apretado." },
+      { market: "Visitante +6.5 handicap", baseConfidence: 63, rationale: "Margen amplio, sin perseguir el favorito." },
     ],
     vip: [
-      { market: "Más de 169.5 puntos", baseConfidence: 72, rationale: "Proyección ofensiva superior a media." },
-      { market: "1Q más de 41.5 puntos", baseConfidence: 71, rationale: "Inicio con pace alto." },
-      { market: "Local -2.5 handicap", baseConfidence: 73, rationale: "Cierre favorable por eficiencia local." },
+      { market: "Más de 212.5 puntos", baseConfidence: 72, rationale: "Total medio-bajo: ritmo alto sin la línea de 220." },
+      { market: "1Q más de 36.5 puntos", baseConfidence: 71, rationale: "Primer cuarto con un margen corto y seguro." },
+      { market: "Local -2.5 handicap", baseConfidence: 73, rationale: "Hándicap corto, no una paliza." },
     ],
   },
   baseball: {
@@ -46,12 +46,12 @@ const MARKET_TEMPLATES = {
   },
   tennis: {
     free: [
-      { market: "Más de 20.5 games", baseConfidence: 62, rationale: "Emparejamiento equilibrado de servicio." },
-      { market: "Ganador del partido: favorito", baseConfidence: 64, rationale: "Jerarquía y forma reciente." },
+      { market: "Ganador del partido: favorito", baseConfidence: 66, rationale: "Mercado básico: quién pasa, sin marcar sets." },
+      { market: "Más de 19.5 games", baseConfidence: 64, rationale: "Total corto, se cumple en partidos normales." },
     ],
     vip: [
-      { market: "Ganador 2-0 sets", baseConfidence: 72, rationale: "Superioridad técnica marcada." },
-      { market: "Hándicap games -2.5 favorito", baseConfidence: 71, rationale: "Dominio sostenido por consistencia." },
+      { market: "Ganador del partido", baseConfidence: 74, rationale: "Lectura de forma, sin exigir 2-0." },
+      { market: "Más de 20.5 games", baseConfidence: 71, rationale: "Un game por encima del mínimo seguro." },
     ],
   },
   mma: {
@@ -66,12 +66,22 @@ const MARKET_TEMPLATES = {
   },
   hockey: {
     free: [
-      { market: "Más de 4.5 goles", baseConfidence: 62, rationale: "Ritmo y volumen de tiros consistentes." },
-      { market: "Doble oportunidad local", baseConfidence: 63, rationale: "Factor local en matchups cerrados." },
+      { market: "Más de 4.5 goles", baseConfidence: 66, rationale: "Total bajo del partido: se cubre sin exigir una goleada." },
+      { market: "Doble oportunidad local", baseConfidence: 64, rationale: "Factor local en matchups cerrados." },
     ],
     vip: [
-      { market: "Más de 5.5 goles", baseConfidence: 71, rationale: "Alta varianza ofensiva proyectada." },
-      { market: "Hándicap local -1.5", baseConfidence: 73, rationale: "Ventaja diferencial en transición." },
+      { market: "Más de 4.5 goles", baseConfidence: 72, rationale: "Misma línea segura; el valor está en el partido, no en 6.5." },
+      { market: "Ganador del partido: local", baseConfidence: 73, rationale: "Moneyline, sin pedir dos goles de margen." },
+    ],
+  },
+  american_football: {
+    free: [
+      { market: "Más de 41.5 puntos", baseConfidence: 65, rationale: "Total NFL por debajo de la media, sin perseguir 48." },
+      { market: "Ganador del partido: favorito", baseConfidence: 64, rationale: "Moneyline del favorito, sin hándicap largo." },
+    ],
+    vip: [
+      { market: "Más de 43.5 puntos", baseConfidence: 72, rationale: "Un escalón sobre el total seguro, todavía bajo la media." },
+      { market: "Local -3.5 handicap", baseConfidence: 71, rationale: "Hándicap corto de campo, no una paliza." },
     ],
   },
 };

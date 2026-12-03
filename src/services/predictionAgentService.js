@@ -14,14 +14,18 @@ const {
   filterFixturesForTips,
   passesQualityGate,
 } = require("../utils/fixtureQuality");
+const { canonSport, softenPick, sportSafetyNote } = require("../utils/safeLine");
 
 const SPORT_MARKET_HINTS = {
   football:
     "1X2, hándicap asiático, over/under goles, ambos marcan, córners. NO Draw No Bet / DNB.",
-  basketball: "spread/handicap, totales de puntos, 1Q/1H totals, ganador del partido.",
-  tennis: "ganador del partido, sets, total games, handicap games.",
+  basketball:
+    "totales de puntos SEGUROS (208.5–217.5), props 3 puntos bajo la línea (máx 22.5), hándicap favorito máximo -4.5, ganador.",
+  tennis: "ganador del partido o más de 19.5/20.5 games. Sin 2-0 en sets.",
   baseball: "moneyline, run line, totales de carreras, F5.",
-  hockey: "ganador (incl. OT si aplica), puck line, totales de goles.",
+  hockey: "Más de 4.5 goles por defecto. Prohibido 6.5 o más. Ganador (incluye OT).",
+  american_football:
+    "ganador del favorito o más de 41.5–44.5 puntos. Prohibido 47.5+ y hándicap mayor a -3.5.",
   mma: "ganador, método (KO/decisión), over/under rounds.",
   esports: "ganador del mapa/partido, totales de mapas, handicap mapas.",
 };
@@ -64,7 +68,9 @@ function buildResearchBrief(fixture) {
       "Si faltan datos de forma/H2H, baja confidence o omite el tip (arrays vacíos).",
       "Free = tip accesible y claro; VIP = edge más fino, no el mismo tip reformulado.",
       "Evita mercados basura (TBD, N/A, empate anulado, tips sin línea concreta).",
-    ],
+      "Prefiere la línea media-baja que se gana seguido, no la cuota alta.",
+      sportSafetyNote(sport),
+    ].filter(Boolean),
   };
 }
 
@@ -98,20 +104,24 @@ function sanitizePick(pick, tier, fixture) {
   if (!raw || looksLikeDrawNoBet(raw)) {
     const home = fixture?.homeTeam || "local";
     const sport = String(fixture?.sport || "football").toLowerCase();
-    if (sport === "basketball") {
-      return tier === "vip" ? "Local -2.5 handicap" : "Más de 159.5 puntos";
+    const kind = canonSport(sport);
+    if (kind === "basketball") {
+      return tier === "vip" ? "Más de 212.5 puntos" : "Más de 208.5 puntos";
     }
-    if (sport === "tennis") {
-      return tier === "vip" ? "Ganador 2-0 sets" : "Más de 20.5 games";
+    if (kind === "tennis") {
+      return tier === "vip" ? "Ganador del partido" : "Más de 19.5 games";
     }
-    if (sport === "hockey") {
-      return tier === "vip" ? "Más de 5.5 goles" : "Más de 4.5 goles";
+    if (kind === "hockey") {
+      return "Más de 4.5 goles";
+    }
+    if (kind === "american_football") {
+      return tier === "vip" ? "Ganador del partido: favorito" : "Más de 41.5 puntos";
     }
     return tier === "vip"
       ? `Victoria ${home} — mercado 1X2`
       : "Más de 1.5 goles";
   }
-  return raw;
+  return softenPick(raw, fixture?.sport);
 }
 
 function toPredictionRecord(fixture, tier, aiData, index, sharedAnalysis) {
