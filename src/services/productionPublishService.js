@@ -14,6 +14,8 @@ const {
   getDailyCap,
   getMaxPicksPerMatch,
   shouldAcceptPickForFixture,
+  canonicalDedupeKey,
+  hasRealTeams,
 } = require("../utils/pickVolume");
 const { enrichPickLogos } = require("./futboolLogoService");
 const logger = require("../utils/logger");
@@ -53,9 +55,9 @@ function mapPickToProductionRow(pick) {
   return {
     sport: String(pick.sport || "football").trim().toLowerCase() || "football",
     league: pick.league || null,
-    home_team_name: String(home).trim() || "Local",
+    home_team_name: String(home).trim(),
     home_team_logo: String(homeLogo || ""),
-    away_team_name: String(away).trim() || "Visitante",
+    away_team_name: String(away).trim(),
     away_team_logo: String(awayLogo || ""),
     prediction,
     confidence:
@@ -73,16 +75,52 @@ function mapPickToProductionRow(pick) {
   };
 }
 
+/** Clave canónica (partido + ángulo de mercado); igual a la columna dedupe_key. */
 function productionDedupeKey(row) {
-  return marketDedupeKey(row);
+  return row?.dedupe_key || canonicalDedupeKey(row) || marketDedupeKey(row);
+}
+
+/** MatuDB responde 409 "Duplicate value: Key (dedupe_key)=(…) already exists."; Postgres 23505. */
+function isUniqueViolation(error) {
+  const code = String(error?.code || error?.status || "");
+  const msg = String(error?.message || "").toLowerCase();
+  return (
+    code === "23505" ||
+    code === "409" ||
+    msg.includes("duplicate") ||
+    msg.includes("unique") ||
+    msg.includes("already exists")
+  );
+}
+
+/** Solo "columna inexistente" (migración pendiente), nunca un duplicado. */
+function isMissingDedupeColumn(error) {
+  const msg = String(error?.message || "").toLowerCase();
+  return msg.includes("dedupe_key") && (msg.includes("column") || msg.includes("does not exist")) && !msg.includes("already exists");
+}
+
+/**
+ * Inserta en planta con dedupe_key. Si la columna aún no existe, reintenta sin ella.
+ * Devuelve { inserted, duplicate, error }.
+ */
+async function insertProductionRow(table, row) {
+  const withKey = { ...row, dedupe_key: canonicalDedupeKey(row) };
+  let { error } = await db.from(table).insert(withKey);
+  if (error && isUniqueViolation(error)) return { inserted: false, duplicate: true };
+  if (error && isMissingDedupeColumn(error)) {
+    ({ error } = await db.from(table).insert(row));
+  }
+  if (error && isUniqueViolation(error)) return { inserted: false, duplicate: true };
+  if (error) return { inserted: false, error };
+  return { inserted: true };
 }
 
 async function loadProductionKeysForDate(table, matchDate) {
   const { data, error } = await db
     .from(table)
-    .select("home_team_name,away_team_name,prediction,match_date")
+    .select("sport,home_team_name,away_team_name,prediction,match_date")
     .eq("match_date", matchDate)
-    .limit(500);
+    .limit(2000);
 
   if (error) {
     throw new Error(error.message || `Error leyendo ${table} para dedupe`);
@@ -105,7 +143,7 @@ async function publishPickToProduction(pick, tier = "free") {
 
   const table = tier === "vip" ? VIP_PROD : FREE_PROD;
   const row = mapPickToProductionRow(pick);
-  if (!row.match_date || !row.prediction) {
+  if (!row.match_date || !row.prediction || !hasRealTeams(row)) {
     return { published: false, reason: "incomplete" };
   }
 
@@ -114,11 +152,15 @@ async function publishPickToProduction(pick, tier = "free") {
     0,
     Number.parseInt(process.env.FACTORY_LATAM_RESERVE_SLOTS || "8", 10) || 8,
   );
-  const { data: dayRows } = await db
+  const { data: dayRows, error: dayErr } = await db
     .from(table)
     .select("id,sport,home_team_name,away_team_name,prediction,confidence,match_date,league")
     .eq("match_date", row.match_date)
-    .limit(600);
+    .limit(2000);
+  if (dayErr) {
+    // Sin lectura fiable no se publica (antes: lista vacía → insert duplicado).
+    return { published: false, reason: "dedupe_read_failed", table };
+  }
   const blob = `${row.league || ""} ${row.home_team_name || ""} ${row.away_team_name || ""}`
     .toLowerCase()
     .normalize("NFD")
@@ -150,9 +192,10 @@ async function publishPickToProduction(pick, tier = "free") {
     return { published: false, reason: "fixture_covered", table, fixtureKey };
   }
 
-  const { error } = await db.from(table).insert(row);
-  if (error) {
-    throw new Error(error.message || `Error publicando en ${table}`);
+  const ins = await insertProductionRow(table, row);
+  if (ins.duplicate) return { published: false, reason: "duplicate_db", table };
+  if (ins.error) {
+    throw new Error(ins.error.message || `Error publicando en ${table}`);
   }
   try {
     const { notifyNewPublishedPick } = require("./predictionNotifyService");
@@ -204,7 +247,7 @@ async function publishQueueDayToProduction(matchDate) {
         .from(table)
         .select("sport,home_team_name,away_team_name,match_date,prediction,confidence")
         .eq("match_date", day)
-        .limit(600);
+        .limit(2000);
       for (const row of data || []) {
         const fk = fixtureTierDedupeKey(row);
         if (!map.has(fk)) map.set(fk, []);
@@ -222,7 +265,7 @@ async function publishQueueDayToProduction(matchDate) {
   for (const row of freeRows) {
     if (freePlantTotal >= dailyCapFree) break;
     const prod = mapPickToProductionRow(row);
-    if (!prod.match_date || !prod.prediction) continue;
+    if (!prod.match_date || !prod.prediction || !hasRealTeams(prod)) continue;
     const fk = fixtureTierDedupeKey(row);
     const existingFx = fixturePicksFree.get(fk) || [];
     if (existingFx.length >= maxPerMatch) continue;
@@ -231,9 +274,13 @@ async function publishQueueDayToProduction(matchDate) {
     if (!shouldAcceptPickForFixture({ existingPicks: existingFx, candidate: prod, tier: "free" })) {
       continue;
     }
-    const { error } = await db.from(FREE_PROD).insert(prod);
-    if (error) {
-      logger.warn(`[publish] abet: ${error.message}`);
+    const ins = await insertProductionRow(FREE_PROD, prod);
+    if (ins.duplicate) {
+      seenFree.add(key);
+      continue;
+    }
+    if (ins.error) {
+      logger.warn(`[publish] abet: ${ins.error.message}`);
       continue;
     }
     seenFree.add(key);
@@ -246,7 +293,7 @@ async function publishQueueDayToProduction(matchDate) {
   for (const row of vipRows) {
     if (vipPlantTotal >= dailyCapVip) break;
     const prod = mapPickToProductionRow(row);
-    if (!prod.match_date || !prod.prediction) continue;
+    if (!prod.match_date || !prod.prediction || !hasRealTeams(prod)) continue;
     const fk = fixtureTierDedupeKey(row);
     const existingFx = fixturePicksVip.get(fk) || [];
     if (existingFx.length >= maxPerMatch) continue;
@@ -255,9 +302,13 @@ async function publishQueueDayToProduction(matchDate) {
     if (!shouldAcceptPickForFixture({ existingPicks: existingFx, candidate: prod, tier: "vip" })) {
       continue;
     }
-    const { error } = await db.from(VIP_PROD).insert(prod);
-    if (error) {
-      logger.warn(`[publish] abetvip: ${error.message}`);
+    const ins = await insertProductionRow(VIP_PROD, prod);
+    if (ins.duplicate) {
+      seenVip.add(key);
+      continue;
+    }
+    if (ins.error) {
+      logger.warn(`[publish] abetvip: ${ins.error.message}`);
       continue;
     }
     seenVip.add(key);
@@ -295,7 +346,7 @@ async function loadProductionFixtureKeysForDate(matchDate) {
         .from(table)
         .select("sport,home_team_name,away_team_name,match_date,prediction,confidence")
         .eq("match_date", matchDate)
-        .limit(600);
+        .limit(2000);
       if (error) continue;
       const rows = data || [];
       if (tier === "free") freeCount = rows.length;

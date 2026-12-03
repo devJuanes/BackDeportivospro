@@ -6,7 +6,12 @@ const { inferTier } = require("../utils/predictionDto");
 const { sortByKickoffAsc, todayMatchDate } = require("../utils/matchSchedule");
 const { scrubPlayStoreText } = require("../utils/playStoreSafe");
 const { marketDedupeKey, fixtureTierDedupeKey, pickHomeTeam, pickAwayTeam } = require("../utils/predictionDedupe");
-const { shouldAcceptPickForFixture, collapsePicksForDisplay } = require("../utils/pickVolume");
+const {
+  shouldAcceptPickForFixture,
+  collapsePicksForDisplay,
+  canonicalDedupeKey,
+  hasRealTeams,
+} = require("../utils/pickVolume");
 
 const TABLE = process.env.DP_PREDICTIONS_TABLE || "dp_predictions";
 
@@ -30,7 +35,8 @@ async function getPredictions(limit = 100, filters = {}) {
     query = query.eq("status", filters.status);
   }
 
-  const fetchCap = filters.collapse === false ? Math.min(limit * 3, 600) : Math.min(limit * 6, 800);
+  // collapse:false lo usa el pipeline para dedupe: debe ver TODO el día (antes tope 600).
+  const fetchCap = filters.collapse === false ? Math.min(limit * 4, 2000) : Math.min(limit * 6, 800);
   // Orden en DB: evita slices aleatorios cuando all=true / sin todayOnly.
   try {
     query = query.order("match_date", { ascending: false }).order("match_hour", { ascending: true });
@@ -60,23 +66,46 @@ async function getPredictionById(id) {
   return row || null;
 }
 
-async function loadDayPredictions(matchDate, sport = null) {
-  let query = db.from(TABLE).select("*").eq("match_date", matchDate).limit(600);
-  if (sport) query = query.eq("sport", String(sport).trim().toLowerCase());
+/**
+ * Picks ya guardados del mismo partido (mismo día + deporte + local).
+ * Lectura acotada al partido: antes se leía el día entero con limit(600) sin orden
+ * y, en días grandes, el partido podía quedar fuera → se reinsertaba cada ciclo.
+ * Lanza si la lectura falla: sin lectura fiable no se inserta (fail-closed).
+ */
+async function loadFixturePredictions(row) {
+  let query = db
+    .from(TABLE)
+    .select("*")
+    .eq("match_date", row.match_date)
+    .eq("sport", row.sport)
+    .eq("home_team", row.home_team)
+    .limit(200);
   const { data, error } = await query;
-  if (error) return [];
-  return (data || []).filter((row) => normalizeMatchDate(row.match_date) === matchDate);
+  if (error) throw new Error(error.message || "lectura dedupe falló");
+  const fixtureKey = fixtureTierDedupeKey(row);
+  return (data || []).filter(
+    (r) => normalizeMatchDate(r.match_date) === row.match_date && fixtureTierDedupeKey(r) === fixtureKey
+  );
+}
+
+function isMissingColumn(error, column) {
+  if (isUniqueViolation(error)) return false; // 409 "Duplicate value: Key (dedupe_key)…" no es columna faltante
+  const msg = String(error?.message || "").toLowerCase();
+  return msg.includes(column) && (msg.includes("column") || msg.includes("does not exist"));
 }
 
 async function createPrediction(payload, baseTier = "free") {
   const tier = inferTier(payload, baseTier);
   const matchHour = normalizeMatchHour(payload.hours || payload.match_hour);
   const sport = String(payload.sport || "football").trim().toLowerCase() || "football";
-  const home = pickHomeTeam(payload);
-  const away = pickAwayTeam(payload);
+  const home = String(pickHomeTeam(payload) || "").trim();
+  const away = String(pickAwayTeam(payload) || "").trim();
   const prediction = scrubPlayStoreText(
     String(payload.prediction || payload.pick_text || "").trim()
   );
+  if (!prediction || !hasRealTeams({ home_team: home, away_team: away })) {
+    return { _already: true, _reason: "incomplete" };
+  }
   const seo = buildPredictionSeo({ ...payload, tier, homeTeam: { name: home }, awayTeam: { name: away } });
 
   const row = {
@@ -100,21 +129,37 @@ async function createPrediction(payload, baseTier = "free") {
     seo_title: scrubPlayStoreText(seo.seo_title) || null,
     seo_description: scrubPlayStoreText(seo.seo_description) || null,
   };
+  row.dedupe_key = canonicalDedupeKey(row);
 
-  const existingDay = await loadDayPredictions(row.match_date, sport);
-  const newKey = marketDedupeKey(row);
-  const duplicate = existingDay.find((r) => marketDedupeKey(r) === newKey);
-  if (duplicate) {
-    return { ...duplicate, _already: true };
+  let sameFixture;
+  try {
+    sameFixture = await loadFixturePredictions(row);
+  } catch (error) {
+    // Antes: error → [] → insertaba igual (duplicado). Ahora: no insertar a ciegas.
+    return { ...row, _already: true, _reason: "dedupe_read_failed", _error: error.message };
   }
-  const fixtureKey = fixtureTierDedupeKey(row);
-  const sameFixture = existingDay.filter((r) => fixtureTierDedupeKey(r) === fixtureKey);
+
+  const duplicate = sameFixture.find(
+    (r) => (r.dedupe_key || canonicalDedupeKey(r)) === row.dedupe_key || marketDedupeKey(r) === marketDedupeKey(row)
+  );
+  if (duplicate) {
+    return { ...duplicate, _already: true, _reason: "duplicate" };
+  }
   if (!shouldAcceptPickForFixture({ existingPicks: sameFixture, candidate: row, tier: baseTier })) {
     return { ...(sameFixture[0] || row), _already: true, _reason: "fixture_covered" };
   }
 
-  const { data, error } = await db.from(TABLE).insert(row);
-  if (error) throw new Error(error.message || "Error creando pronóstico");
+  let { data, error } = await db.from(TABLE).insert(row);
+  if (error && isMissingColumn(error, "dedupe_key")) {
+    // Migración aún no aplicada: insertar sin la columna (el chequeo en app sigue activo).
+    const { dedupe_key: _omit, ...legacy } = row;
+    ({ data, error } = await db.from(TABLE).insert(legacy));
+  }
+  if (error) {
+    // Índice UNIQUE(dedupe_key): otro ciclo/proceso ya lo insertó → no es error.
+    if (isUniqueViolation(error)) return { ...row, _already: true, _reason: "duplicate_db" };
+    throw new Error(error.message || "Error creando pronóstico");
+  }
   return Array.isArray(data) ? data[0] : data;
 }
 
@@ -160,6 +205,7 @@ function isUniqueViolation(error) {
   const msg = String(error?.message || error || "").toLowerCase();
   return (
     code === "23505" ||
+    code === "409" ||
     msg.includes("duplicate") ||
     msg.includes("unique") ||
     msg.includes("already exists")

@@ -27,12 +27,14 @@ const {
   getMaxPicksPerMatch,
   shouldAcceptPickForFixture,
   selectTopPicksPerFixture,
+  canonicalDedupeKey,
 } = require("../utils/pickVolume");
 const { formatDateInTimezone } = require("../utils/helpers");
 const logger = require("../utils/logger");
 
+/** Partido + ángulo de mercado ("gana", "ganador", "victoria" = misma clave). */
 function buildMatchKey(row) {
-  return marketDedupeKey(row);
+  return canonicalDedupeKey(row) || marketDedupeKey(row);
 }
 
 function fixtureKeyForTier(fixture, sport) {
@@ -121,8 +123,8 @@ async function runPredictionPipeline(options = {}) {
 
   /** Existentes del día: claves por mercado + lista por partido (máx. N tips). */
   const [existingFree, existingVip] = await Promise.all([
-    getFreePredictions(500, { todayOnly: true, date: calendarDayIso, sport, collapse: false }),
-    getVipPredictions(500, { todayOnly: true, date: calendarDayIso, sport, collapse: false }),
+    getFreePredictions(2000, { todayOnly: true, date: calendarDayIso, sport, collapse: false }),
+    getVipPredictions(2000, { todayOnly: true, date: calendarDayIso, sport, collapse: false }),
   ]);
   const existingFreeKeys = new Set(existingFree.map(buildMatchKey));
   const existingVipKeys = new Set(existingVip.map(buildMatchKey));
@@ -308,6 +310,9 @@ async function runPredictionPipeline(options = {}) {
       continue;
     }
     const created = await createFreePrediction(pick);
+    if (created?._reason === "dedupe_read_failed") {
+      logger.warn(`[pipeline] free sin insertar (lectura dedupe falló): ${created._error}`);
+    }
     if (created?._already) {
       usedMarketKeys.add(key);
       existingFreeKeys.add(key);
@@ -338,6 +343,9 @@ async function runPredictionPipeline(options = {}) {
       continue;
     }
     const created = await createVipPrediction(pick);
+    if (created?._reason === "dedupe_read_failed") {
+      logger.warn(`[pipeline] vip sin insertar (lectura dedupe falló): ${created._error}`);
+    }
     if (created?._already) {
       usedMarketKeys.add(key);
       existingVipKeys.add(key);

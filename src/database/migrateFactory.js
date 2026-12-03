@@ -312,6 +312,16 @@ async function runFactoryMigrations() {
       event_type TEXT,
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );`,
+    // Anti-duplicados a nivel BD: partido + ángulo de mercado (ver canonicalDedupeKey).
+    // Filas viejas quedan con NULL (no chocan); src/scripts/dedupePredictions.js las limpia y rellena.
+    ...[
+      process.env.DP_PREDICTIONS_TABLE || "dp_predictions",
+      process.env.FACTORY_PROD_FREE_TABLE || "abet",
+      process.env.FACTORY_PROD_VIP_TABLE || "abetvip",
+    ].flatMap((table) => [
+      `ALTER TABLE IF EXISTS ${table} ADD COLUMN IF NOT EXISTS dedupe_key TEXT;`,
+      `CREATE UNIQUE INDEX IF NOT EXISTS ux_${table}_dedupe_key ON ${table}(dedupe_key);`,
+    ]),
   ];
 
   for (const sql of statements) {
